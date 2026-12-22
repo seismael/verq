@@ -559,4 +559,21 @@ impl VerificationBundle {
         ]);
         encode_canonical_value(&value)
     }
+
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, MarketError> {
+        let v = decode_exact_value(bytes)?;
+        let map = parse_int_key_map(&v)?;
+        if map.len() != 5 {
+            return Err(MarketError::InvalidCbor(
+                "unexpected VerificationBundle field count",
+            ));
+        }
+        Ok(Self {
+            quote_cbor: expect_bytes(req_field(&map, 1)?)?.to_vec(),
+            receipt_cbor: expect_bytes(req_field(&map, 2)?)?.to_vec(),
+            receipt_body_cbor: expect_bytes(req_field(&map, 3)?)?.to_vec(),
+            host_pubkey: expect_fixed::<32>(req_field(&map, 4)?)?,
+            buyer_pubkey: expect_fixed::<32>(req_field(&map, 5)?)?,
+        })
+    }
 }

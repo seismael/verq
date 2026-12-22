@@ -4,12 +4,12 @@ Thank you for your interest in contributing to **VERQ** (*Verifiable Exchange & 
 
 Please read [`AGENTS.md`](./AGENTS.md), [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), and [`docs/MARKET_SPEC.md`](./docs/MARKET_SPEC.md) before submitting code or specification proposals.
 
-## Canonical Documentation Policy
+## Documentation Alignment & Canonical Policy
 
 `docs/ARCHITECTURE.md`, `docs/MARKET_SPEC.md`, and `AGENTS.md` are the **canonical sources of truth**.
 
-- Do **not** modify canonical documents inside unrelated pull requests.
-- If you discover an ambiguity, bug, or conflict in a canonical doc, open an issue describing the exact file, section, and discrepancy, and wait for maintainer approval before submitting a documentation PR.
+- Keep documentation, architecture, `README.md`, `CHANGELOG.md`, and CI **strictly aligned** with every approved change—never leave stale crate lists, outdated commands, or conflicting specs behind.
+- Any breaking or normative change to `docs/` or `AGENTS.md` requires explicit maintainer approval first.
 
 ## Code of Conduct
 
@@ -32,16 +32,12 @@ at your option. Unless explicitly stated otherwise, any contribution intentional
 - **Components:** `rustfmt` and `clippy`
 - **Python (for Gate 5 cross-language conformance):** Python `3.12+` with `pip install cbor2 cryptography blake3`
 
-```bash
-git clone https://github.com/seismael/verq.git
-cd verq
-```
-
-### Workspace Layout
+### Workspace Layout (4 Crates)
 
 - `crates/verq-core` — `#![no_std]` domain primitives, `ContentId`, `ErrorCode`, `AimdCreditWindow`, and `SessionAccounting` (`#![forbid(unsafe_code)]`)
-- `crates/verq-market` — 4-message canonical CBOR codec (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`), native 16 KiB BLAKE3 `bao-tree` verification, Ed25519 signing/verification, `SliceAck` all-counter MACs, and `SettlementAdapter` (`#![forbid(unsafe_code)]`)
-- `crates/verq-node` — Live `iroh` + `iroh-blobs` single-connection QUIC hoster & buyer (`ALPN = "verq-market/0"`), shared `Connection::export_keying_material()`, persistent reconnect debt tracking, and testnet session-voucher hook (`#![forbid(unsafe_code)]`)
+- `crates/verq-market` — 4-message canonical CBOR codec (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`), `VerificationBundle`, native 16 KiB BLAKE3 `bao-tree` verification, Ed25519 signing/verification, `SliceAck` all-counter MACs, and `SettlementAdapter` (`#![forbid(unsafe_code)]`)
+- `crates/verq-node` — Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster, disk-streaming resumable buyer (`BaoBlob::from_file`, `fetch_verified_to_file`, `.verq.resume`), shared `Connection::export_keying_material()`, persistent reconnect debt tracking, and live x402 v2 HTTP facilitator + EIP-3009 USDC settlement (`x402.rs`) (`#![forbid(unsafe_code)]`)
+- `crates/verq-cli` — Standalone `verq` binary (`verq host`, `verq fetch`, `verq verify`) (`#![forbid(unsafe_code)]`)
 
 ## Mandatory Verification Suite
 
@@ -54,15 +50,18 @@ cargo test --workspace
 cargo check -p verq-core --no-default-features
 cargo test -p verq-core --no-default-features
 cargo run -p verq-market --example export_gate5_vector
+cargo run -p verq-cli -- verify vectors/gate5_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_x402_sepolia_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor
+python conformance/python/verify_receipt.py vectors/gate5_x402_sepolia_bundle.cbor
 ```
 
 ## Pull Request Guidelines
 
-1. **Keep PRs focused:** One logical change per pull request.
-2. **Preserve all 8 protocol invariants:** Canonical RFC 8949 CBOR (Tag 2 for `u128 > u64::MAX`), body-only signature preimages, mandatory `buyer_ack_sig`, 16 KiB verify-before-ack against `iroh_blobs::Hash`, exact verified-byte credit release, persistent reconnect debt tracking, exact slice-boundary resume, and all-counter `SliceAck` MACs.
-3. **Add tests:** Cover new encoding, verification, credit-window, and reconnect paths with deterministic tests.
-4. **Commit messages:** Follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`, `ci:`).
+1. **Real implementations only:** Zero mocks or stubbed handlers in production crates/CLI. Loopback servers belong strictly inside `tests/`.
+2. **Keep PRs focused & docs aligned:** One logical change per PR; update matching docs when behavior or architecture changes with approval.
+3. **Preserve all 8 protocol invariants** listed in `AGENTS.md §3` and `docs/MARKET_SPEC.md`.
+4. **Commit messages:** Follow [Conventional Commits](https://www.conventionalcommits.org/).
 5. **Security issues:** Do **not** open public issues for security vulnerabilities. Follow [`SECURITY.md`](./SECURITY.md).

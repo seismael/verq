@@ -54,8 +54,11 @@ jobs:
       - name: Install Python conformance dependencies
         run: pip install cbor2 cryptography blake3
 
-      - name: Verify all Gate 5 Golden Test Vectors in Python
+      - name: Verify all Gate 5 Golden Test Vectors (CLI + Python)
         run: |
+          cargo run -p verq-cli -- verify vectors/gate5_bundle.cbor
+          cargo run -p verq-cli -- verify vectors/gate5_x402_sepolia_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor
+          python conformance/python/verify_receipt.py vectors/gate5_x402_sepolia_bundle.cbor

@@ -1,4 +1,5 @@
-//! Live `iroh 1.7` QUIC host serving a `BaoBlob` (`iroh_blobs::Hash`) under ALPN `verq-market/0`.
+//! Live `iroh 1.7` QUIC host serving a disk-backed or memory-backed `BaoBlob` (`iroh_blobs::Hash`)
+//! under single-connection ALPN `verq-market/0`.
 //!
 //! Persists per-session credit windows, `highest_sent_slice`, and retry budgets across hard
 //! QUIC reconnects so disconnecting never resets unpaid host exposure.
@@ -12,7 +13,7 @@ use iroh::endpoint::{Connection, presets};
 use iroh::{Endpoint, EndpointAddr, Watcher};
 use tokio::task::JoinHandle;
 use verq_core::accounting::{AimdCreditWindow, SessionAccounting};
-use verq_core::{Digest32, SLICE_QUANTUM_BYTES, SessionId};
+use verq_core::{Digest32, QuoteId, SLICE_QUANTUM_BYTES, SessionId};
 use verq_market::{
     CreditWindowParams, Ed25519Identity, Quote, QuoteBody, RailOffer, RangeRequest, SlaCommitment,
     SliceAck, ValidityWindow, compute_slice_ack_mac, types::MARKET_SCHEMA_VERSION,
@@ -39,6 +40,22 @@ pub enum FaultMode {
         target_slice: u64,
         truncate_bytes: usize,
     },
+}
+
+/// Configuration for spawning a live `IrohHost` (CLI or programmatic).
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub identity: Ed25519Identity,
+    pub quote_id: QuoteId,
+    pub blob: BaoBlob,
+    pub rail: String,
+    pub ask_rate_per_slice: u128,
+    pub pay_to: Vec<u8>,
+    pub credit_window: CreditWindowParams,
+    pub validity: ValidityWindow,
+    pub bind_addr: Option<SocketAddr>,
+    pub use_relays: bool,
+    pub fault: FaultMode,
 }
 
 /// Persistent session state surviving across QUIC reconnects.
@@ -73,7 +90,7 @@ pub struct IrohHost {
 }
 
 impl IrohHost {
-    /// Spawns a live loopback `iroh` QUIC host serving `blob` under ALPN `verq-market/0`.
+    /// Convenience loopback spawner retained for automated test suites.
     pub async fn spawn(
         identity: Ed25519Identity,
         blob: BaoBlob,
@@ -83,44 +100,76 @@ impl IrohHost {
         credit_window: CreditWindowParams,
         fault: FaultMode,
     ) -> Result<Self, NodeError> {
-        let rail = rail.into();
-        let quote_body = QuoteBody {
-            version: MARKET_SCHEMA_VERSION,
+        Self::spawn_with_config(HostConfig {
+            identity,
             quote_id: [0xA9; 16],
-            content_id: blob.content_id(),
-            slice_size: SLICE_QUANTUM_BYTES as u32,
-            offers: vec![RailOffer {
-                rail,
-                ask_rate_per_slice,
-                pay_to,
-            }],
+            blob,
+            rail: rail.into(),
+            ask_rate_per_slice,
+            pay_to,
             credit_window,
-            sla: SlaCommitment {
-                min_throughput_bps: 100_000_000,
-                max_latency_ms: 50,
-            },
             validity: ValidityWindow {
                 not_before_ms: 1_766_000_000_000,
                 not_after_ms: 1_766_999_999_999,
             },
-            host_key_id: identity.key_id(),
-        };
-        let quote = identity.sign_quote(quote_body)?;
+            bind_addr: Some(([127, 0, 0, 1], 0).into()),
+            use_relays: false,
+            fault,
+        })
+        .await
+    }
 
-        let bind_addr: SocketAddr = ([127, 0, 0, 1], 0).into();
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .bind_addr(bind_addr)
-            .map_err(|e| NodeError::Transport(format!("host bind_addr failed: {e}")))?
-            .alpns(vec![VERQ_MARKET_ALPN.to_vec()])
-            .bind()
-            .await
-            .map_err(|e| NodeError::Transport(format!("host endpoint bind failed: {e}")))?;
+    /// Spawns a live `iroh` QUIC host configured for local, LAN, or relay-assisted NAT traversal.
+    pub async fn spawn_with_config(config: HostConfig) -> Result<Self, NodeError> {
+        let quote_body = QuoteBody {
+            version: MARKET_SCHEMA_VERSION,
+            quote_id: config.quote_id,
+            content_id: config.blob.content_id(),
+            slice_size: SLICE_QUANTUM_BYTES as u32,
+            offers: vec![RailOffer {
+                rail: config.rail,
+                ask_rate_per_slice: config.ask_rate_per_slice,
+                pay_to: config.pay_to,
+            }],
+            credit_window: config.credit_window,
+            sla: SlaCommitment {
+                min_throughput_bps: 100_000_000,
+                max_latency_ms: 50,
+            },
+            validity: config.validity,
+            host_key_id: config.identity.key_id(),
+        };
+        let quote = config.identity.sign_quote(quote_body)?;
+
+        let endpoint = if config.use_relays {
+            let mut builder = Endpoint::builder(presets::N0).alpns(vec![VERQ_MARKET_ALPN.to_vec()]);
+            if let Some(addr) = config.bind_addr {
+                builder = builder
+                    .bind_addr(addr)
+                    .map_err(|e| NodeError::Transport(format!("host bind_addr failed: {e}")))?;
+            }
+            builder
+                .bind()
+                .await
+                .map_err(|e| NodeError::Transport(format!("host relay bind failed: {e}")))?
+        } else {
+            let addr = config
+                .bind_addr
+                .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
+            Endpoint::builder(presets::Minimal)
+                .bind_addr(addr)
+                .map_err(|e| NodeError::Transport(format!("host bind_addr failed: {e}")))?
+                .alpns(vec![VERQ_MARKET_ALPN.to_vec()])
+                .bind()
+                .await
+                .map_err(|e| NodeError::Transport(format!("host endpoint bind failed: {e}")))?
+        };
 
         let shared = Arc::new(HostShared {
-            identity,
+            identity: config.identity,
             quote,
-            blob,
-            fault,
+            blob: config.blob,
+            fault: config.fault,
             fault_fired: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             last_exporter_secret: Mutex::new(None),
@@ -146,7 +195,7 @@ impl IrohHost {
         })
     }
 
-    /// Returns the dialable `EndpointAddr` for local QUIC connections.
+    /// Returns the dialable `EndpointAddr` for QUIC connections.
     #[must_use]
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.watch_addr().get()

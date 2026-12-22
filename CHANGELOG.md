@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Disk Streaming, `verq` CLI & Live x402 v2 EIP-3009 USDC Settlement
+- **`crates/verq-cli` (`verq` binary):** Standalone CLI implementing `verq host`, `verq fetch` (free, local voucher, or live Base Sepolia/Mainnet x402 v2 USDC), and `verq verify` (offline canonical CBOR + optional `--file` 16 KiB Bao root check).
+- **Multi-GB Disk Streaming & Crash Recovery (`verq-node`):** Added `BaoBlob::from_file` (streaming `outboard_post_order` with zero full-file RAM buffering), `HostConfig`/`IrohHost::spawn_with_config` (LAN/static or `iroh` N0 relays), and `IrohBuyer::fetch_verified_to_file` with persistent `.verq.resume` crash checkpoints and partial-tail truncation (`tests/disk_resume_gates.rs`).
+- **Live x402 v2 HTTP Facilitator & EIP-3009 USDC (`verq-node/src/x402.rs`):** Added `X402FacilitatorAdapter` implementing real EIP-712 `TransferWithAuthorization` signing (`k256` + `tiny-keccak`), `POST /verify` + `POST /settle` HTTP calls, EIP-55 checksum formatting, signer recovery, fail-closed rejection handling, and `vectors/gate5_x402_sepolia_bundle.cbor` (`tests/x402_facilitator_gates.rs`).
+- **`verq-market`:** Added `VerificationBundle::decode_canonical` and `MarketError::SettlementFailed`.
+- **Governance (`AGENTS.md`):** Added mandatory production-grade standards (real implementations only, zero mocks in production, strict doc/architecture alignment on every approved change).
+
 ### Changed — End-to-End Refactor to `verq-market/0.1`
 - **3-Crate Workspace:** Replaced the legacy 11-frame binary architecture with a lean, zero-leftover 3-crate workspace: `verq-core` (`#![no_std]`), `verq-market` (4-message canonical CBOR + native `bao-tree`), and `verq-node` (live `iroh 1.7` + `iroh-blobs 0.105` QUIC harness).
 - **`verq-core`:** Absorbed `AimdCreditWindow`, `SessionAccounting`, and `VerifiedAckDelta` into `src/accounting.rs` (separating exact verified-byte credit release from slice-unit billing), keeping `#![no_std]` and zero `unsafe`.

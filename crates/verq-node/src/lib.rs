@@ -1,8 +1,5 @@
-//! Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster and buyer harness for VERQ (`verq-market/0`).
-//!
-//! Multiplexes `verq-market` CBOR control frames (Stream 0) and 16 KiB `bao-tree` verified ranges
-//! committed to `iroh_blobs::Hash` (Streams 1..N) over a single `iroh::endpoint::Connection`,
-//! sharing one TLS exporter secret via `Connection::export_keying_material()`.
+//! Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster, multi-GB disk-streaming buyer, and live
+//! Base Sepolia x402 v2 HTTP facilitator settlement adapter for VERQ (`verq-market/0`).
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +8,7 @@ pub mod buyer;
 pub mod host;
 pub mod settlement_hook;
 pub mod wire;
+pub mod x402;
 
 use thiserror::Error;
 use verq_market::MarketError;
@@ -47,13 +45,24 @@ pub enum NodeError {
     #[error("QUIC stream truncated mid-slice (received {received_bytes} bytes before EOF/reset)")]
     StreamSeveredMidSlice { received_bytes: usize },
 
+    #[error("resume checkpoint mismatch: {0}")]
+    ResumeMismatch(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
 pub use bao::BaoBlob;
-pub use buyer::{IrohBuyer, TransferOutcome};
-pub use host::{FaultMode, IrohHost};
+pub use buyer::{FetchToFileRequest, FileTransferOutcome, IrohBuyer, TransferOutcome};
+pub use host::{FaultMode, HostConfig, IrohHost};
 pub use settlement_hook::{SettlementMode, TestnetSettlementHook};
 pub use verq_market::bao::{encode_slice_range, verify_and_decode_slice_range};
 pub use wire::derive_connection_exporter_secret;
+pub use x402::{
+    BASE_MAINNET_CHAIN_ID, BASE_MAINNET_RAIL, BASE_MAINNET_USDC_ASSET, BASE_MAINNET_USDC_NAME,
+    BASE_SEPOLIA_CHAIN_ID, BASE_SEPOLIA_RAIL, BASE_SEPOLIA_USDC_ASSET, BASE_SEPOLIA_USDC_NAME,
+    DEFAULT_FACILITATOR_URL, Eip3009Authorization, USDC_EIP712_VERSION, X402FacilitatorAdapter,
+    X402FacilitatorConfig, X402SettleRequest, X402SettleResponse, X402VerifyResponse,
+    compute_eip3009_signing_digest, format_eip55_address, parse_evm_address,
+    recover_eip3009_signer,
+};

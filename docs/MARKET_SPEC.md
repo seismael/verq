@@ -228,8 +228,9 @@ VerificationBundle = {
 }
 ```
 
-Required conformance vectors verified by `conformance/python/verify_receipt.py`:
+Required conformance vectors verified by `verq verify` and `conformance/python/verify_receipt.py`:
 
 * `vectors/gate5_bundle.cbor` — Standard USDC pricing (`524289` bytes = 32 full + 1-byte tail, 1 net tx).
 * `vectors/gate5_tag2_bundle.cbor` — CBOR Tag 2 (`0xC2`) positive bignum parity (`rate = u64::MAX + 42`, `amount = 55340232221128654971`).
 * `vectors/gate5_live_iroh_bundle.cbor` — Live `iroh` + `iroh-blobs` QUIC transfer with shared TLS exporter binding (`1048577` bytes = 64 full + 1-byte tail, Base Sepolia `x402:eip155:84532:USDC`).
+* `vectors/gate5_x402_sepolia_bundle.cbor` — Live `iroh` QUIC disk-backed transfer settled via x402 v2 HTTP facilitator (`/verify` + `/settle`) with real EIP-3009 secp256k1 signature recovery and 32-byte tx hash embedded in `ReceiptBody.settlement_ref.reference`.

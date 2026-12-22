@@ -46,6 +46,9 @@ pub enum MarketError {
         deposit_cap: u128,
     },
 
+    #[error("settlement rail failed: {0}")]
+    SettlementFailed(String),
+
     #[error(
         "connection severed mid-slice at index {slice_index} after {received_bytes} partial bytes"
     )]

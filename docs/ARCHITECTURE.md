@@ -104,7 +104,10 @@ Every constraint in VERQ v0.1 is the direct result of engineering audits and liv
 | **Bounded Host Credit + Reconnect Exploit Defense** | Live QUIC tests prove active refusal (`credit_limit_exceeded`) when acks pause and prove hard QUIC reconnect cannot reset unpaid debt. |
 | **Exact Mid-Slice Severance & Non-Aligned Resume** | Hard `conn.close()` at 8 KiB mid-slice on non-aligned blobs (`2 MiB + 1 B` / `64 MiB + 1 B`) discards partial buffers, rebinds to a fresh TLS exporter secret, and resumes at exact `cumulative_verified_bytes`. |
 | **Single Net Session Settlement** | Multi-window transfers produce `N` off-chain voucher updates and exactly `1` net settlement transaction referenced in `Receipt.settlement_ref`. |
-| **Cross-Language Byte-Identical Interoperability** | Independent Python `cbor2` verifier validates Rust-emitted `Quote`, `Receipt`, `ReceiptBody`, Ed25519 signatures, and CBOR Tag 2 (`u128 > u64::MAX`) bignums byte-for-byte. |
+| **Cross-Language Byte-Identical Interoperability** | Independent Python `cbor2` verifier validates Rust-emitted `Quote`, `Receipt`, `ReceiptBody`, Ed25519 signatures, CBOR Tag 2 (`u128 > u64::MAX`) bignums, live `iroh` QUIC receipts, and x402 v2 Sepolia receipts byte-for-byte. |
+| **Multi-GB Disk Streaming & Crash Recovery** | `BaoBlob::from_file` streams on-disk files via `outboard_post_order` without RAM buffering; `IrohBuyer::fetch_verified_to_file` persists `.verq.resume` checkpoints, truncates unverified trailing junk on restart, and resumes strictly at `cumulative_verified_bytes`. |
+| **Live x402 v2 EIP-3009 USDC Settlement** | `X402FacilitatorAdapter` signs real EIP-712 `TransferWithAuthorization` messages (`k256` + `tiny-keccak`), executes `POST /verify` + `POST /settle` against an x402 v2 facilitator, embeds the 32-byte tx hash in `ReceiptBody.settlement_ref.reference`, and fails closed on rejection. |
+| **Standalone `verq` CLI** | `crates/verq-cli` ships `verq host`, `verq fetch`, and `verq verify` (including offline `--file` 16 KiB Bao root verification) backed exclusively by real transport, disk I/O, and cryptographic paths. |
 
 ---
 
