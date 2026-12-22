@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Canonical Specification Suite (`docs/`):** Frozen `verq/1` (`1.0-draft`) normative documentation covering protocol specification (`SPEC.md`), architecture (`ARCHITECTURE.md`), security model (`SECURITY_MODEL.md`), economics & settlement (`ECONOMICS_AND_SETTLEMENT.md`), architectural decision records (`ADRS.md`), verification plan (`VERIFICATION_PLAN.md`), roadmap (`ROADMAP.md`), and master index (`INDEX.md`).
-- **Governance (`AGENTS.md`):** Engineering and AI agent contract enforcing canonical documentation immutability, protocol invariants, anti-regression guardrails, and verification gates.
-- **`verq-core` (`v0.1.0`):** `no_std`-compatible, `#![forbid(unsafe_code)]` crate implementing the 35-byte `ContentID`, RFC 4648 base32 encoding/decoding, `verq-v1-*` domain separation tags (DSTs), deterministic error registry, capability/revocation bounds, TLV parity rules, `fips-strict` feature gate, and core protocol traits.
-- **`verq-wire` (`v0.1.0`):** `no_std`-compatible, `#![forbid(unsafe_code)]` crate implementing canonical LEB128 varints, deterministic 11-frame wire codec with GREASE TLV handling, RLE-encoded `BITFIELD` parser, and AIMD credit-window state machine with `0-RTT` and `VerifyBeforeAck` enforcement.
-- **Open-Source Standards:** Dual licensing (`MIT OR Apache-2.0`), `.gitignore`, `.gitattributes`, `.editorconfig`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, GitHub Actions CI workflow, issue templates, and PR template.
+### Changed — End-to-End Refactor to `verq-market/0.1`
+- **3-Crate Workspace:** Replaced the legacy 11-frame binary architecture with a lean, zero-leftover 3-crate workspace: `verq-core` (`#![no_std]`), `verq-market` (4-message canonical CBOR + native `bao-tree`), and `verq-node` (live `iroh 1.7` + `iroh-blobs 0.105` QUIC harness).
+- **`verq-core`:** Absorbed `AimdCreditWindow`, `SessionAccounting`, and `VerifiedAckDelta` into `src/accounting.rs` (separating exact verified-byte credit release from slice-unit billing), keeping `#![no_std]` and zero `unsafe`.
+- **`verq-market`:** Removed custom `merkle.rs` and switched directly to native 16 KiB BLAKE3 `bao-tree` (`BlockSize::from_chunk_log(4)`) with bit-for-bit root parity against `iroh_blobs::Hash`. Enforced persistent reconnect debt tracking (`MAX_UNACKED_RETRIES_PER_WINDOW = 2`), `Quote.validity` bounds, and real CBOR Tag 2 (`0xC2`) `u128` bignum parity.
+- **`verq-node`:** Added live single-connection `iroh` QUIC multiplexing (`ALPN = "verq-market/0"`), shared `Connection::export_keying_material()` TLS exporter binding, persistent per-session host ledger across reconnects, and `TestnetSettlementHook` (`x402:eip155:84532:USDC`).
+- **Canonical Docs:** Replaced obsolete v0 specification drafts with `docs/ARCHITECTURE.md` and `docs/MARKET_SPEC.md`, and updated `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, GitHub templates, and CI.
+- **Cross-Language Conformance:** Added `conformance/python/verify_receipt.py` verifying `vectors/gate5_bundle.cbor`, `vectors/gate5_tag2_bundle.cbor`, and `vectors/gate5_live_iroh_bundle.cbor`.
+
+### Removed
+- Dissolved `crates/verq-wire/` (obsolete 11-frame binary codec, LEB128 varints, and GREASE TLVs).
+- Removed `crates/verq-core/src/traits.rs`, `crates/verq-core/src/dst.rs`, and `crates/verq-market/src/merkle.rs`.
+- Removed obsolete docs (`docs/SPEC.md`, `docs/ADRS.md`, `docs/ECONOMICS_AND_SETTLEMENT.md`, `docs/INDEX.md`, `docs/ROADMAP.md`, `docs/SECURITY_MODEL.md`, `docs/VERIFICATION_PLAN.md`).

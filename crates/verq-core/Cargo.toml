@@ -1,6 +1,6 @@
 [package]
 name = "verq-core"
-description = "Core traits, 35-byte ContentID, deterministic error registry, and frozen constants for the VERQ (verq/1) protocol."
+description = "no_std domain primitives, normative constants, error codes, and deterministic AIMD credit/accounting state machine for VERQ (verq-market/0.1)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,6 @@ categories.workspace = true
 [features]
 default = ["std"]
 std = ["thiserror/std"]
-# Enforces FIPS 140-3 strict MTI profile selection (0x0002 SHA256_MERKLE16K only).
-fips-strict = []
 
 [dependencies]
 thiserror.workspace = true

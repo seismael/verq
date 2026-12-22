@@ -3,6 +3,6 @@ contact_links:
   - name: Security Vulnerability Report
     url: https://github.com/seismael/verq/security/advisories/new
     about: Please report security vulnerabilities privately via GitHub Security Advisories.
-  - name: Canonical Protocol Documentation
-    url: https://github.com/seismael/verq/blob/main/docs/INDEX.md
-    about: Read the normative specification and governance docs before filing an issue.
+  - name: Canonical Protocol Specification
+    url: https://github.com/seismael/verq/blob/main/docs/MARKET_SPEC.md
+    about: Read the normative verq-market/0.1 specification before filing an issue.

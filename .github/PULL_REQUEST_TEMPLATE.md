@@ -8,9 +8,10 @@
 
 ## Checklist
 
-- [ ] **Canonical docs untouched:** No file under `docs/` or `AGENTS.md` was modified without explicit prior maintainer approval.
-- [ ] **Protocol invariants preserved:** No payload encryption in Layers 1–3, no classical-only fallback, no `CANCEL_RANGE` frame, canonical LEB128 varints, and strict `verq-v1-*` DST usage.
-- [ ] **Tests added/updated:** Deterministic unit tests cover new logic and error paths.
+- [ ] **Canonical docs untouched:** `docs/ARCHITECTURE.md`, `docs/MARKET_SPEC.md`, and `AGENTS.md` were not modified without explicit prior maintainer approval.
+- [ ] **8 protocol invariants preserved:** Canonical RFC 8949 CBOR (Tag 2 `0xC2` for `u128 > u64::MAX`), body-only signatures, mandatory `buyer_ack_sig`, 16 KiB `bao-tree` verify-before-ack, exact verified-byte credit release, persistent reconnect debt tracking, exact slice-boundary resume, and all-counter `SliceAck` MACs.
+- [ ] **Honest cryptographic boundary:** No dummy `fips-strict` feature on crates linking `blake3` or `ed25519-dalek`.
+- [ ] **Tests added/updated:** Deterministic tests cover new logic and failure paths.
 - [ ] **License:** My contribution is licensed under `MIT OR Apache-2.0`.
 
 ## Verification Gates
@@ -18,5 +19,9 @@
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
-- [ ] `cargo check --workspace --no-default-features`
-- [ ] `cargo check --workspace --no-default-features --features fips-strict`
+- [ ] `cargo check -p verq-core --no-default-features`
+- [ ] `cargo test -p verq-core --no-default-features`
+- [ ] `cargo run -p verq-market --example export_gate5_vector`
+- [ ] `python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor`
+- [ ] `python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor`
+- [ ] `python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor`

@@ -1,5 +1,5 @@
 name: Feature or Spec Proposal
-description: Propose a new feature, improvement, or canonical specification change.
+description: Propose a new feature, improvement, or MARKET_SPEC change.
 labels: ["enhancement"]
 body:
   - type: markdown
@@ -12,8 +12,8 @@ body:
       label: Proposal Type
       options:
         - Implementation feature / enhancement
-        - Canonical doc / SPEC change (requires approval)
-        - ADR proposal
+        - Canonical doc / MARKET_SPEC change (requires approval)
+        - New payment rail adapter
         - Tooling / CI improvement
     validations:
       required: true
@@ -28,7 +28,7 @@ body:
     id: invariants
     attributes:
       label: Protocol Invariants Impact
-      description: Confirm whether this affects any invariant in `AGENTS.md` (zero payload encryption in core, 35B ContentID, PQ wire security, Verify-Before-Ack, FIPS boundary).
+      description: Confirm whether this affects any of the 8 invariants in `AGENTS.md` / `docs/MARKET_SPEC.md`.
     validations:
       required: true
   - type: textarea

@@ -1,0 +1,24 @@
+[package]
+name = "verq-node"
+description = "Live iroh + iroh-blobs QUIC hoster and buyer harness for VERQ Market Vocabulary (verq-market/0)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+iroh.workspace = true
+iroh-blobs.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tokio.workspace = true
+verq-core = { workspace = true, features = ["std"] }
+verq-market.workspace = true
+
+[lints]
+workspace = true

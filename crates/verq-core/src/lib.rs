@@ -1,37 +1,27 @@
-//! Core domain types, normative constants, Domain Separation Tags, deterministic error registry,
-//! and pluggable Hexagonal trait contracts for the **VERQ** (*Verifiable Exchange over QUIC*,
-//! ALPN `verq/1`) protocol.
+//! Core `#![no_std]` domain primitives, normative constants, error codes, and deterministic
+//! credit/accounting state machine for the **VERQ Market Vocabulary** (`verq-market/0.1`).
 //!
-//! This crate contains zero I/O, zero unsafe code, and is `#![no_std]`-compatible (requiring
-//! `alloc`) so it compiles identically across native daemons, FIPS 140-3 strict builds, and
-//! browser WebAssembly targets.
+//! Zero I/O, zero `unsafe`, and zero heap allocation required.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod accounting;
 pub mod constants;
-pub mod dst;
 pub mod error;
-pub mod traits;
 pub mod types;
 
-pub use constants::*;
-pub use dst::*;
-pub use error::{
-    ContentIdError, DiscoveryError, ErrorCode, SettlementError, TransportError, VerifyError,
+pub use accounting::{AimdCreditWindow, SessionAccounting, VerifiedAckDelta};
+pub use constants::{
+    DEFAULT_CREDIT_WINDOW_STEP_BYTES, DEFAULT_INITIAL_CREDIT_WINDOW_BYTES,
+    DEFAULT_MAX_CREDIT_WINDOW_BYTES, MAX_UNACKED_RETRIES_PER_WINDOW, MIN_CREDIT_WINDOW_FLOOR_BYTES,
+    SLICE_QUANTUM_BYTES,
 };
-pub use traits::{
-    BoxFuture, DataStreamResult, DiscoveryProvider, IntegrityProfile, PeerHint, SettlementDriver,
-    TransportConnection,
-};
+pub use error::{ContentIdError, ErrorCode};
 pub use types::{
-    CapabilityScopes, ContentId, Digest32, IntegrityProfileId, KeyId, Nonce16, ObjectKind, QuoteId,
-    RealmId, ReceiptPolicy, SessionId, SigAlgId, compute_cumulative_units, is_critical_id,
-    is_grease_tlv, is_ignorable_id, slice_count_for_bytes, validate_capability_ttl,
-    validate_revocation_epoch,
+    ContentId, Digest32, IntegrityProfileId, KeyId, Nonce16, ObjectKind, QuoteId, SessionId,
+    compute_cumulative_units, slice_count_for_bytes,
 };

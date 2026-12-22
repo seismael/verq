@@ -2,23 +2,31 @@
 resolver = "3"
 members = [
     "crates/verq-core",
-    "crates/verq-wire",
+    "crates/verq-market",
+    "crates/verq-node",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/seismael/verq"
 homepage = "https://verq.direct"
-keywords = ["quic", "post-quantum", "merkle", "p2p", "verifiable"]
+keywords = ["quic", "merkle", "bao", "p2p", "verifiable"]
 categories = ["network-programming", "cryptography", "no-std"]
 
 [workspace.dependencies]
+bao-tree = "0.17"
+blake3 = "1.8"
+ciborium = "0.2"
+ed25519-dalek = "3.0"
+iroh = "1.7"
+iroh-blobs = "0.105"
 thiserror = { version = "2.0", default-features = false }
+tokio = { version = "1.45", features = ["full"] }
 verq-core = { path = "crates/verq-core", default-features = false }
-verq-wire = { path = "crates/verq-wire", default-features = false }
+verq-market = { path = "crates/verq-market" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

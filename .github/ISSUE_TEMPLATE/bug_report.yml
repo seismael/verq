@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug in verq-core, verq-wire, or a protocol conformance issue.
+description: Report a bug in verq-core, verq-market, verq-node, or conformance tooling.
 labels: ["bug"]
 body:
   - type: markdown
@@ -12,24 +12,25 @@ body:
       label: Component
       options:
         - verq-core
-        - verq-wire
+        - verq-market
+        - verq-node
+        - Python conformance verifier / vectors
         - Canonical docs (read-only escalation)
         - CI / Build / Tooling
-        - Other
     validations:
       required: true
   - type: textarea
     id: description
     attributes:
       label: Description
-      description: Clear description of the bug or discrepancy with `docs/SPEC.md`.
+      description: Clear description of the bug or discrepancy with `docs/MARKET_SPEC.md`.
     validations:
       required: true
   - type: textarea
     id: reproduction
     attributes:
       label: Reproduction Steps / Test Vector
-      description: Steps, minimal code, or binary hex vector to reproduce the issue.
+      description: Steps, minimal code, or CBOR/hex vector to reproduce the issue.
       render: text
     validations:
       required: true
@@ -37,11 +38,11 @@ body:
     id: expected
     attributes:
       label: Expected Behavior
-      description: What should happen according to `docs/SPEC.md` (cite section if applicable).
+      description: What should happen according to `docs/MARKET_SPEC.md` (cite section if applicable).
     validations:
       required: true
   - type: input
     id: environment
     attributes:
       label: Environment
-      placeholder: e.g., rustc 1.85+, Windows/Linux/macOS, feature flags
+      placeholder: e.g., rustc 1.91+, Python 3.12+, Windows/Linux/macOS

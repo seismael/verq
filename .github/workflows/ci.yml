@@ -1,4 +1,4 @@
-name: CI
+name: VERQ CI
 
 on:
   push:
@@ -11,47 +11,51 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  RUSTFLAGS: "-D warnings"
 
 jobs:
-  fmt:
-    name: Format
+  rust-and-conformance:
+    name: Rust Gates + Python CBOR Conformance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSRV >= 1.91)
+        uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
+          components: rustfmt, clippy
 
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (strict -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace (all unit + 5 live iroh QUIC gates)
+        run: cargo test --workspace
+
+      - name: Verify verq-core no_std build & tests
+        run: |
+          cargo check -p verq-core --no-default-features
+          cargo test -p verq-core --no-default-features
+
+      - name: Export fresh Gate 5 canonical CBOR vectors
+        run: cargo run -p verq-market --example export_gate5_vector
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+          python-version: "3.12"
 
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      - name: Install Python conformance dependencies
+        run: pip install cbor2 cryptography blake3
 
-  no-std-and-fips:
-    name: no_std & FIPS-strict Gate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Check no_std (default features disabled)
-        run: cargo check --workspace --no-default-features
-      - name: Check fips-strict feature gate
-        run: cargo check --workspace --no-default-features --features fips-strict
+      - name: Verify all Gate 5 Golden Test Vectors in Python
+        run: |
+          python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
+          python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor
+          python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor

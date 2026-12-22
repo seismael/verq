@@ -1,174 +1,144 @@
-# VERQ Reference Architecture (`ARCHITECTURE.md`)
+# VERQ System Architecture & Design Rationale (`ARCHITECTURE.md`)
 
-**Protocol:** VERQ (*Verifiable Exchange over QUIC*, ALPN `verq/1`)  
-**Status:** Informative Architecture Guide (Normative wire rules reside in [`docs/SPEC.md`](./SPEC.md))  
-**License:** Dual `MIT OR Apache-2.0`
-
----
-
-## 1. Architectural Philosophy: The Hourglass ("Narrow Waist")
-
-Universal data protocols fail when they standardize domain semantics (media codecs, folder schemas, ad networks, or specific blockchains) and succeed when they freeze a minimal **Narrow Waist** while pushing innovation strictly above and below it.
-
-VERQ is structured around three foundational separation principles:
-1. **Integrity Is Decoupled From Trust:** Every 16 KiB slice is mathematically self-verifying against its 35-byte `ContentID` before it is written to disk or acknowledged for payment. Clients never trust hosts, relays, or caches to behave honestly.
-2. **Transport Integrity Is Decoupled From Payload Secrecy:** VERQ's core (Layers 0–3) secures the *wire* and *access realms* with mandatory Post-Quantum cryptography, while treating payload bytes as completely opaque. Applications apply encryption at rest (AES-256-GCM, XChaCha20-Poly1305, MLS, DRM, or plaintext) above Layer 4 before hashing.
-3. **Metering Is Decoupled From Monetization:** Cryptographic delivery receipts (`ReceiptPolicy`) are independent of monetary settlement (`SettlementDriver`). An air-gapped enterprise runs at `$0` cost with non-repudiable `AUDIT_ONLY` proofs using the exact same wire machine as a commercial USDC swarm.
+**Version:** `0.1` (Verified & Frozen from Live QUIC + Python Conformance Implementation)  
+**Status:** Authoritative Architectural Reference
 
 ---
 
-## 2. The 7-Layer Reference Stack (Layers 0–6)
+## 1. Executive Summary & Core Innovation
+
+Data is an economic and operational asset that must be stored, replicated, and retrieved reliably across organizational and trust boundaries. Today, the bulk transfer ecosystem is split into disconnected halves:
+
+* **Verified P2P streaming (`iroh-blobs`)** moves 16 KiB content-addressed chunks over QUIC at wire speed, but assumes every host serves bandwidth for free and emits no commercial or audit receipts.
+* **Machine payment rails (`x402`, `MPP`, USDC channels, enterprise FinOps invoices)** settle programmatic value cleanly, but sit over centralized HTTP APIs with zero chunk-level verification against untrusted hosts.
+* **Crypto storage networks & paid-CDN prototypes** hard-couple transport, verification, and payment to a single blockchain, native token, or vendor SDK.
+
+**VERQ's innovation is a minimal, chain-agnostic, rail-agnostic Market Vocabulary (Layer 2)** that bridges verified bulk streaming and arbitrary payment rails using **4 canonical CBOR messages** (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`) plus **deterministic credit-window and resume accounting**.
+
+It enables two parties who have never met—and share no proprietary SDK—to exchange gigabyte-to-terabyte artifacts for **free (`ask = 0`)** or **paid (`ask > 0`)** while guaranteeing:
+
+1. **Buyer economic safety:** Never pay for a corrupted byte (`Verify-Before-Ack` at 16 KiB granularity).
+2. **Host economic safety:** Unpaid in-flight exposure is strictly bounded (`AimdCreditWindow`, e.g., `256 KiB` scaling to `4 MiB`) and survives reconnects.
+3. **Deterministic resilience:** Hard mid-slice disconnects discard partial buffers and resume at the exact byte offset with zero double-counting or skipped bytes.
+4. **Portable non-repudiable proof:** Every completed transfer yields an offline-verifiable `Receipt` signed by the buyer (`buyer_ack_sig`) and linked cryptographically to the host's signed `Quote` and settlement reference.
+
+---
+
+## 2. The Three-Layer Architecture
 
 ```text
-+=============================================================================+
-| LAYER 6: DOMAIN APPLICATIONS & USER EXPERIENCE                              |
-| AI Model Loaders | Enterprise Workspaces | Regulated MFT | Fleet OTA | Apps |
-| (Payload Encryption at Rest, UI, Search Catalogs, Human Ratings, DRM/KMS)   |
-+=============================================================================+
-| LAYER 5.5: ZERO-REWRITE DROP-IN ADAPTERS                                    |
-| s3-bridge (S3 API) | oci-snapshotter (FUSE) | otel-audit-sink | x402 Bridge |
 +-----------------------------------------------------------------------------+
-| LAYER 5: SWARM INTELLIGENCE & RUNTIME SDK                                   |
-| Cost/RTT/QoS Peer Router | .data/.obao4/.bitfield Store | Cache-to-Earn     |
-| FastCDC Delta Chunker | Pinning SLA Responder | Browser WASM Client         |
-+=============================================================================+
-| LAYER 4: PLUGGABLE CONTROL PLANES (Orthogonal Seams)                        |
-| [4A SettlementDriver]  [4B DiscoveryProvider]  [4C Key Conventions]         |
-| none/v1 (MTI)          URI Hints (MTI)         Opaque KeyEnvelope           |
-| direct-escrow/v1       K8s / DNS / mDNS        (OIDC / MLS / PQ-Wrap / KMS) |
-| clearinghouse/v1       Delegated HTTP / DHT    [4D Referrer Envelopes]      |
-|                                                DAG-CBOR + ML-DSA-65 + WoT   |
-+=============================================================================+
-| LAYER 3: VERIFIABLE TRANSFER & METERING WIRE MACHINE  <-- THE NARROW WAIST  |
-| 11 Canonical Binary Frames | Control Stream 0 + Independent Data Streams N  |
-| Range-Amortized Merkle Streaming | RLE BITFIELD | AIMD Window | SLA Monitor |
-+=============================================================================+
-| LAYER 2: REALM ISOLATION & CAPABILITY ACCESS CONTROL                        |
-| Phase-1 RealmProof (Zero-Leakage) | Phase-2 ML-DSA-65 KeyID Registration    |
-| Offline PQ Capability Chains | Monotonic RevocationEpoch | 0-RTT Guardrails |
-+=============================================================================+
-| LAYER 1: ALGORITHM-AGILE CRYPTOGRAPHIC DATA MODEL                           |
-| 35-Byte ContentID (IntegrityProfileID || ObjectKind || RootDigest)          |
-| 0x0001 BLAKE3_BAO4 (MTI) | 0x0002 SHA256_MERKLE16K (FIPS 140-3 MTI)         |
-| ObjectKinds: RAW_BLOB | HASH_SEQ | STREAM_MANIFEST (PrevRoots[] + Compaction)|
-+=============================================================================+
-| LAYER 0: SUBSTRATE & MULTIPLEXED TRANSPORT BINDING                          |
-| Native: Iroh 1.3+ QUIC (UDP NAT Traversal) | TCP + PQ-mTLS (Data Center)    |
-| Browser: HTTP/3 WebTransport + AutoTLS (*.verq.direct) | WSS Fallback       |
-+=============================================================================+
+| LAYER 3 — APPLICATIONS & PROFILES (Out of Core Wire Spec)                   |
+|   * AI Model / Weight Distribution CLI & Cluster Fetcher (v0.1 Primary)     |
+|   * Multi-Cloud / Data-Center Audited Replication (s3-bridge, OTel sink)    |
+|   * Rights-Cleared Metered Media Delivery                                   |
+|   * Discovery Profiles (DHT, HTTP registry, static peers)                   |
+|   * Reputation Profiles (accumulated Receipts, optional host bonds)         |
++-----------------------------------------------------------------------------+
+| LAYER 2 — VERQ MARKET VOCABULARY (Owned & Standardized by VERQ)             |
+|   * 4 Canonical CBOR Messages: Quote, RangeRequest, SliceAck, Receipt       |
+|   * Accounting Engine: AimdCreditWindow + SessionAccounting (no_std)        |
+|   * Offline Verifier: Quote + Receipt + Rail Math + Signature Verification  |
+|   * Rail Registry: none/v1 | x402:<caip2>:<asset> | mpp:* | invoice:*       |
++-----------------------------------------------------------------------------+
+| LAYER 1 — COMPOSABLE PLUMBING (Composed, Never Rebuilt)                     |
+|   * v0.1 Transport: iroh 1.7 QUIC (single-connection ALPN "verq-market/0")  |
+|   * v0.1 Integrity: iroh-blobs 0.105 (16 KiB BLAKE3 bao-tree, root parity)  |
+|   * v0.1 Session Binding: QUIC Connection::export_keying_material()         |
+|   * v0.1 Settlement: Cumulative off-chain vouchers -> 1 net tx per session  |
+|   * v2 Reserved Seam: Raw quinn + rustls (aws-lc-rs FIPS/CNSA) + SHA-256/384|
++-----------------------------------------------------------------------------+
 ```
 
-### Layer Responsibilities & Strict Exclusions
+---
 
-| Layer | Core Responsibility | Explicitly Forbidden at This Layer |
-| :--- | :--- | :--- |
-| **Layer 0 (Transport)** | Moves ordered, independent multiplexed byte streams over `X25519MLKEM768`-protected channels; handles NAT traversal and address validation. | Parsing `ContentID`s, inspecting byte payloads, or executing settlement logic. |
-| **Layer 1 (Data Model)** | Defines self-describing 35-byte `ContentID`s, 16 KiB Merkle/Bao verification profiles (`0x0001`, `0x0002`), and structural kinds (`RAW_BLOB`, `HASH_SEQ`, `STREAM_MANIFEST`). | Payload encryption at rest, AEAD payload nonces, MIME types, or domain file formats. |
-| **Layer 2 (Realm & Auth)** | Enforces cryptographic network boundaries (`RealmID`), hides closed realms via `RealmProof`, binds `HELLO` transcripts with `ML-DSA-65`, and verifies offline Capability Chains against `RevocationEpoch`. | Central per-request auth calls on the data path or classical-only signature fallback. |
-| **Layer 3 (Narrow Waist)** | Executes the 11-frame binary wire machine across Control `Stream 0` and Data `Stream N`, enforces Verify-Before-Ack, manages AIMD credit windows (`256 KiB -> 4 MiB`), and handles `CHALLENGE_PROBE`. | Blockchain RPC calls, ad creatives, content indexing, or bespoke TCP-only workarounds. |
-| **Layer 4 (Control Planes)** | Plugs domain-specific settlement (`4A`), peer routing (`4B`), external KMS descriptors (`4C`), and detached signed metadata (`4D`) into Layer 3 via strict traits. | Mutating Layer 3 wire frames or breaking MTI fallback interoperability. |
-| **Layer 5 / 5.5 (Runtime & Adapters)** | Provides multi-peer range scheduling, hedged racing against tarpit peers, three-file disk layout (`.data`/`.obao4`/`.bitfield`), Cache-to-Earn eviction, and drop-in S3/OCI/FUSE/OTel/x402 adapters. | Locking callers into a single application vertical or UI paradigm. |
-| **Layer 6 (Applications)** | Owns payload encryption (Encrypt-then-Hash prior to ingestion), UX, catalogs, search, user reputation/ratings, and commercial billing models. | Re-implementing transport verification, custom wire framing, or ad-hoc range retries. |
+## 3. Why We Designed It This Way (Key Architectural Decisions)
+
+Every constraint in VERQ v0.1 is the direct result of engineering audits and live implementation tests:
+
+### Decision 1: 4 Canonical CBOR Messages Instead of an 11-Frame Custom Binary Protocol
+* **Why:** Earlier drafts invented custom LEB128 varints, 11 bespoke frames, GREASE TLVs, and an explicit host-signed `CreditWindow` frame. Those added massive parser surface area and dead round-trips without adding security.
+* **Result:** Only 4 wire messages (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`) encoded in **Deterministic CBOR (RFC 8949 §4.2.1)** with integer keys. Any language with a standard CBOR library (`ciborium` in Rust, `cbor2` in Python) achieves bit-for-bit interoperability in ~150 lines of code and slots natively into **RFC 9942 (COSE Receipts)**.
+
+### Decision 2: Single-Connection Multiplexing Over `iroh` (`ALPN = "verq-market/0"`)
+* **Why:** Running a separate sidecar QUIC connection for receipts alongside a separate `iroh-blobs` connection produces two unrelated TLS handshakes and two unrelated exporter secrets—breaking session binding.
+* **Result:** Control Stream `0` (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`) and Data Streams `1..N` (`bao-tree` 16 KiB verified ranges) ride the **exact same `iroh::endpoint::Connection`**. Both endpoints derive an identical 32-byte `tls_exporter_secret` via `Connection::export_keying_material()`.
+
+### Decision 3: Native `iroh_blobs::Hash` (`bao-tree` 16 KiB) Root Alignment
+* **Why:** Maintaining a custom Merkle tree alongside `iroh-blobs` creates two incompatible content IDs for the exact same file.
+* **Result:** `ContentId` (`IntegrityProfileId::Blake3Bao4 = 0x0001`) commits directly to `iroh_blobs::Hash` (`bao-tree` `BlockSize::from_chunk_log(4)`, 16 KiB leaves with exact unpadded trailing leaves). Any blob stored in `iroh-blobs` is immediately quotable and verifiable in VERQ with zero re-hashing.
+
+### Decision 4: Mandatory `buyer_ack_sig` Over Canonical `ReceiptBody` + Symmetric MAC on `SliceAck`
+* **Why:**
+  * A seller-only receipt is infinitely forgeable (a malicious host can claim it served terabytes to innocent buyers). Making `buyer_ack_sig` mandatory proves beneficiary receipt and enables third-party offline verification using public keys alone.
+  * Signing every in-flight `SliceAck` with an asymmetric signature wastes CPU/bandwidth; instead, `SliceAck` uses a fast keyed BLAKE3 MAC derived from `tls_exporter_secret` covering **all** cumulative counters (`session_id`, `content_id`, `slices`, `bytes`, `billable_units`) to defeat counter-rollback attacks.
+  * Signing strictly over canonical `ReceiptBody` (never the outer `Receipt` wrapper) lets the host optionally countersign (`host_sig`) without altering the buyer's signed bytes.
+
+### Decision 5: Separate Verified Bytes From Billable Slices
+* **Why:** Releasing credit as `delta_slices * 16_384` over-credits the host window on any non-aligned file (e.g., `64 MiB + 1 byte`).
+* **Result:**
+  * `credit_release_bytes = delta(cumulative_verified_bytes)` (1-byte tail releases `1` byte).
+  * `cumulative_billable_units = cumulative_verified_slices * ask_rate_per_slice`.
+  * Per-rail `u128` pricing (`RailOffer`) supports 2-decimal fiat invoices, 6-decimal USDC, and 18-decimal EVM/FIL units without overflow.
+
+### Decision 6: Persistent Reconnect Accounting & Bounded Unacked Retries
+* **Why:** Resetting `unpaid_bytes_in_flight = 0` when a QUIC connection drops lets an attacker download 256 KiB, never ack, disconnect, reconnect, and steal an entire 5 GiB model for `$0`.
+* **Result:** Hosts persist `AimdCreditWindow`, `SessionAccounting`, `highest_sent_slice`, and `unacked_retry_count` per `SessionId` across reconnects. Re-requesting unacked slices after a hard mid-slice drop is allowed up to `MAX_UNACKED_RETRIES_PER_WINDOW = 2`; requesting *new* slices past `highest_sent_slice` actively fails closed with `CreditLimitExceeded`.
+
+### Decision 7: Cumulative Session Vouchers Instead of Per-Window On-Chain Settlements
+* **Why:** Settling on-chain every 2 MiB on a 5 GiB download triggers 2,560 transactions, destroying latency and economics.
+* **Result:** `SettlementAdapter` authorizes off-chain cumulative vouchers per verified window (zero on-chain tx per window) against a funded deposit cap (`x402 upto` or `MPP session`), executing **one** net settlement transaction at session close.
+
+### Decision 8: Honest Cryptographic Boundaries (No Fake FIPS Claims)
+* **Why:** `iroh`, `iroh-blobs`, `blake3`, and `ed25519-dalek` are optimal for high-speed decentralized data markets, but sit outside CMVP FIPS 140-3 validated module boundaries and do not satisfy CNSA 2.0 (`SHA-384` + `ML-KEM-1024` + `ML-DSA-87`).
+* **Result:** VERQ v0.1 stays clean and honest on `iroh-blobs` + Ed25519 (`0x0101`) + BLAKE3 (`0x0001`). `ContentId` and `KeyId` reserve algorithm IDs (`0x0002` SHA-256, `0x0003` SHA-384, `ML-DSA-65`/`87`) so a future v2 compliance crate on raw `quinn` + `rustls(aws-lc-rs)` can plug into the exact same 4-message Layer 2 vocabulary without contaminating v0.1.
 
 ---
 
-## 3. Orthogonal Deployment Matrix
+## 4. Proven Capabilities (Verified Across All 5 Gates)
 
-Because **Realm Isolation (Layer 2)**, **Receipt Auditing (Layer 3)**, **Economic Settlement (Layer 4A)**, and **Payload Secrecy (Layer 6)** are completely independent, a single `verq-node` binary supports radically different topologies purely through configuration:
-
-| Deployment Archetype | Layer 2 (`RealmID`) | Layer 3 (`ReceiptPolicy`) | Layer 4A (`SettlementDriver`) | Layer 6 (Payload State) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Air-Gapped Corporate Intranet** | Private (`Hash(OrgRoot)`) | `NONE` or `AUDIT_ONLY` | `none/v1` ($0 cost) | Plaintext or Corp-Encrypted |
-| **Regulated Healthcare / Defense MFT** | Consortium Private | `AUDIT_ONLY` (PQ non-repudiable) | `none/v1` (grant/internal) | App-Encrypted (FIPS AES-256-GCM) |
-| **Zero-Knowledge Multi-Cloud Burst** | Private or Public (`0x00`) | `SETTLEMENT_LINKED` | `clearinghouse/v1` (FinOps) | App-Encrypted (Encrypt-then-Hash) |
-| **Public AI Weights & `x402` Swarm** | Public (`0x00..00`) | `SETTLEMENT_LINKED` | `direct-escrow/v1` (USDC) / `x402` | Plaintext or Paywall-Encrypted |
-| **Open-Source / Community Mirror** | Public (`0x00..00`) | `NONE` | `none/v1` ($0 cost) | Plaintext |
-
----
-
-## 4. Dual-Path Connectivity Architecture (Native vs. Browser)
-
-Browser sandboxes forbid raw UDP sockets, making Iroh's browser WASM transport relay-only. To avoid $0.09–$0.50/GB TURN relay taxes and double-encryption relay ceilings while keeping a single wire protocol, VERQ splits Layer 0 into two interoperable paths speaking identical `verq/1` frames:
-
-```text
-  [Native Daemons / Desktop / Mobile FFI / AI Agents]
-        |
-        +--- Direct UDP Hole-Punching (Iroh 1.3+ QUIC, ~90% direct) ---> [Seeder / Edge Node]
-        |         (Fallback: rate-limited stateless iroh-relay)                ^
-        |                                                                      |
-  [Browser WASM Client (verq-wasm)]                                            |
-        |                                                                      |
-        +--- Direct HTTP/3 WebTransport + AutoTLS (*.<id>.verq.direct) --------+
-                  (Strict Firewall Fallback: HTTPS/2 WSS over same AutoTLS host)
-```
-
-* **Native Path:** Uses `iroh` v1.3+ QUIC for WAN P2P hole-punching and `TCP + PQ-mTLS` (via HTTP/2 or yamux compatibility bridge) inside locked-down Kubernetes clusters or air-gapped data centers.
-* **Browser Path:** Public-IP Edge Seeders obtain automated Let's Encrypt wildcard certificates (`*.<base36-endpoint-id>.verq.direct`) via an open-source stateless ACME DNS-01 broker, allowing browsers to dial Edge Seeders directly over WebTransport with zero manual DNS setup and zero 14-day pinned-certificate expiry limits.
+| Capability | Verification Evidence |
+| --- | --- |
+| **Free (`ask = 0`) & Paid (`ask > 0`) Multi-Rail Quoting** | `QuoteBody.offers` supports `none/v1` and arbitrary `u128` paid rails simultaneously; offline verifier checks `Quote.validity`, `host_key_id`, and `host_sig`. |
+| **16 KiB Verify-Before-Ack Streaming** | Live `iroh` QUIC tests prove corrupted slice `0` and corrupted final 1-byte trailing leaf both abort with `0` acks, `0` verified bytes, and `0` vouchers. |
+| **Bounded Host Credit + Reconnect Exploit Defense** | Live QUIC tests prove active refusal (`credit_limit_exceeded`) when acks pause and prove hard QUIC reconnect cannot reset unpaid debt. |
+| **Exact Mid-Slice Severance & Non-Aligned Resume** | Hard `conn.close()` at 8 KiB mid-slice on non-aligned blobs (`2 MiB + 1 B` / `64 MiB + 1 B`) discards partial buffers, rebinds to a fresh TLS exporter secret, and resumes at exact `cumulative_verified_bytes`. |
+| **Single Net Session Settlement** | Multi-window transfers produce `N` off-chain voucher updates and exactly `1` net settlement transaction referenced in `Receipt.settlement_ref`. |
+| **Cross-Language Byte-Identical Interoperability** | Independent Python `cbor2` verifier validates Rust-emitted `Quote`, `Receipt`, `ReceiptBody`, Ed25519 signatures, and CBOR Tag 2 (`u128 > u64::MAX`) bignums byte-for-byte. |
 
 ---
 
-## 5. Storage Engine Layout (Layer 5 Reference Node)
+## 5. Supported User Stories (Layer 3 Applications)
 
-To eliminate KV-store write amplification and multi-minute cold-boot re-hashing on 100 GB+ blobs (e.g., LLM weights or genomic archives), `verq-node` persists every cached `ContentID` using a separated three-file layout:
+### Story 1 — AI Model, LoRA & Dataset Distribution (Primary v0.1 Demand Wedge)
+* **Scenario:** An AI developer, CI runner, or autonomous agent pulls a 5 GB–70 GB quantized model checkpoint without hitting centralized hub rate limits (`429`) or paying `$0.09/GB` hyperscaler egress.
+* **How VERQ powers it:** Independent hosts (GPU clusters, bare-metal mirrors, community seeders) advertise `Quote`s at `ask = 0` (community) or `$0.01–$0.05/GB` (fast SLA-bound peers) on `x402:eip155:8453:USDC` or `mpp:session:*`. The buyer verifies every 16 KiB slice against `iroh_blobs::Hash`, pays only for verified bytes via a single session-close settlement, and archives the signed `Receipt` as provenance.
 
-1. **`<content_id>.data`:** Contiguous raw opaque payload bytes (stored inline in the local metadata DB only when $\le 16\text{ KiB}$).
-2. **`<content_id>.obao4` (or `.m16k` for FIPS `0x0002`):** Pre-computed 16 KiB chunk-group Merkle outboard tree (~0.39% of payload size), enabling instant zero-copy `RANGE_OPEN` streaming and nanosecond `CHALLENGE_PROBE` responses.
-3. **`<content_id>.bitfield`:** Persisted validity mask of verified 16 KiB chunk groups. Enables immediate crash recovery, mid-transfer resumption across network handoffs, and instantaneous RLE `BITFIELD (0x06)` generation.
+### Story 2 — Decentralized Cache-to-Earn Data Market
+* **Scenario:** Data is hosted as a profitable asset across independent clusters. Operators cache high-demand blobs (datasets, software releases, archival packages) and set competitive per-slice asks to earn bandwidth revenue on demand.
+* **How VERQ powers it:** Buyers query competing `Quote`s across hosts via a pluggable Discovery profile, route across free and paid peers by price/throughput/reputation, and generate portable mutually signed `Receipt`s that feed verifiable host reputation.
 
----
+### Story 3 — Multi-Cloud & Data-Center Audited Bulk Sync
+* **Scenario:** An engineering team replicates 100 GB+ snapshots, VM images, or database dumps across unstable WAN links between cloud VPCs or on-prem clusters, streaming verified audit records into SIEM/OpenTelemetry.
+* **How VERQ powers it:** Uses `ask = 0` (`none/v1` or `invoice:*`). Dropping the WAN link mid-transfer resumes at the exact verified 16 KiB slice with zero double-counting, while offline-verifiable `Receipt`s prove exact byte ranges arrived intact.
 
-## 6. Rust Workspace & Hexagonal Dependency Topology
+### Story 4 — Private / Internal Artifact Distribution
+* **Scenario:** An enterprise distributes internal ML checkpoints, build artifacts, and container layers across internal build farms without external payment rails or public discovery.
+* **How VERQ powers it:** Static peer hints + `none/v1` (`ask = 0`) deliver high-speed QUIC verified transfers with exact resume and auditable delivery receipts.
 
-The reference implementation enforces strict Hexagonal Architecture with **zero circular dependencies** and `#![forbid(unsafe_code)]` across `verq-core` and `verq-wire`:
+### Story 5 — Rights-Cleared Metered Media Delivery (Layer 3 Application)
+* **Scenario:** A content publisher, indie studio, or federated creator platform delivers rights-cleared HLS/DASH video segments via distributed hosts, funding bandwidth from settled subscriptions or compliant ad revenue.
+* **How VERQ powers it:** The player requests segmented byte ranges via `RangeRequest`, verifies every 16 KiB chunk before playback, and settles verified host delivery via `MPP` sessions or delayed publisher payouts (`invoice:*`). *Note:* Content licensing, manifests, and ad anti-fraud belong strictly in Layer 3—VERQ stays neutral transport-market infrastructure.
 
-```text
-verq-workspace/
-├── Cargo.toml
-├── crates/
-│   ├── verq-core/         # Frozen Layer 1-4 traits, 35B ContentID, ErrorCode, zero I/O, no_std-friendly
-│   ├── verq-crypto/       # aws-lc-rs PQ primitives (X25519MLKEM768, ML-DSA-65), BLAKE3 .obao4, FIPS SHA-256
-│   ├── verq-wire/         # Deterministic Big-Endian + LEB128 codec for 11 frames, AIMD credit state machine
-│   ├── verq-transport/    # TransportConnection impls: Iroh 1.3+ QUIC, WebTransport+AutoTLS, PQ-mTLS
-│   ├── verq-node/         # Layer 4 drivers (none, TAP/RAV, x402, HTTP router, K8s) + Layer 5 swarm & store
-│   ├── verq-wasm/         # Browser WASM client (verq-wire + IntegrityProfile verifier over WebTransport/WSS)
-│   └── verq-cli/          # CLI binary + Layer 5.5 adapters (s3-bridge, oci-snapshotter, otel-audit-sink)
-├── contracts/             # Ownerless, zero-fee EVM (Solidity) & Solana (Anchor) TAP/RAV escrow contracts
-└── formal/                # Stateright / TLA+ state-machine models & Golden Binary Test Vectors
-```
-
-### Mandatory-to-Implement (MTI) Interoperability Floor
-To prevent pluggable layers from fracturing the ecosystem into incompatible silos, **every compliant VERQ implementation MUST implement**:
-* **Integrity:** `IntegrityProfile 0x0001` (`BLAKE3_BAO4`) — or `0x0002` (`SHA256_MERKLE16K`) in `--features fips-strict` builds.
-* **Transport:** `QUIC` / `WebTransport` over `X25519MLKEM768` with `verq/1` ALPN.
-* **Settlement:** `none/v1` (zero-cost baseline).
-* **Discovery:** Embedded URI peer hints (`verq://<id>?p=<peer>`).
+### Story 6 — Regulated Audited Post-Quantum Bulk Transfer (Reserved v2 Compliance Profile)
+* **Scenario:** Healthcare, banking, or defense contractors requiring FIPS 140-3 (`SHA-256` + `ML-DSA-65`) or CNSA 2.0 (`SHA-384` + `ML-KEM-1024` + `ML-DSA-87`) over static firewall-controlled endpoints without P2P relays.
+* **How VERQ supports it cleanly in v2:** Reuse the exact same Layer 2 `verq-market` 4-message CBOR vocabulary and `verq-core` accounting engine, swap Layer 1 to raw `quinn` + `rustls(aws-lc-rs)` with reserved profiles `0x0002` / `0x0003`, and bind settlement to `invoice:*`.
 
 ---
 
-## 7. End-to-End Cross-Industry Vertical Traces
+## 6. Explicit Non-Goals (Permanent Boundaries)
 
-To validate that the 7-layer boundary holds across incompatible industries without violating core agnosticism, four production workloads are traced top-to-bottom:
-
-### Trace 1: Multi-Cloud AI Model Weight Swarm (Paid Public Market)
-* **Layer 6 / 5.5:** GPU cluster runs `oci-snapshotter` or AI weight loader pulling a 140 GB open-weight checkpoint (`RAW_BLOB` or `HASH_SEQ`), escaping $0.05–$0.09/GB hyperscaler egress.
-* **Layer 5:** Peer Router scores bare-metal seeders by `AskRatePerSlice`, measured RTT, and SLA compliance, swarming disjoint 4 MiB ranges across 10–16 peers with endgame racing on the final 1%.
-* **Layer 4:** `4B` URI Hints + Delegated HTTP Router; `4A` `direct-escrow/v1` (Base USDC TAP/RAV) or `clearinghouse/v1` (`x402` v2); `4D` lab-signed model provenance & SBOM `ReferrerEnvelopes`.
-* **Layers 3 -> 0:** `RealmID = 0x00` | `IntegrityProfile 0x0001` (BLAKE3) | pipelined 4 MiB AIMD credit windows | native `Iroh QUIC`.
-
-### Trace 2: Regulated Healthcare / Defense Cross-Org Bulk Transfer (Zero-Cost Audited)
-* **Layer 6 / 5.5:** Clinical genomics portal encrypts 500 GB DICOM/DNA archives at rest using corporate FIPS AES-256-GCM *before* handing opaque ciphertext to VERQ; exports delivery proofs via `otel-audit-sink`.
-* **Layer 5:** Multi-site transfer daemon resumes across WAN interruptions via persisted `.bitfield` without re-transmitting verified 16 KiB slices.
-* **Layer 4:** `4A` `none/v1` ($0 cost) | `4B` internal Consortium DNS | `4D` IRB-signed certification envelopes.
-* **Layers 3 -> 0:** `RealmID = Hash(ConsortiumRoot)` + 10-min PQ Capability Tokens + `RevocationEpoch` | `ReceiptPolicy = AUDIT_ONLY` (emits non-repudiable `ML-DSA-65` checkpoints) | `IntegrityProfile 0x0002` (FIPS 140-3 `SHA-256`) | `TCP + PQ-mTLS` or `QUIC`.
-
-### Trace 3: Enterprise Distributed Workspace & Shared Folders (Zero-Cost Private)
-* **Layer 6 / 5.5:** Desktop client provides OS FUSE mount, folder conflict UI, and Encrypt-then-Hash using corporate OIDC + MLS group keys (enabling GDPR cryptographic shredding by destroying group keys).
-* **Layer 5:** FastCDC chunks modified files into deltas so editing 10 KB in a 2 GB CAD file appends only one new chunk to the `HASH_SEQ`; LAN peers are prioritized over WAN office servers.
-* **Layer 4:** `4A` `none/v1` | `4B` mDNS + Internal DNS/K8s | `4C` opaque `core.key-envelope/v1` referencing corporate MLS/KMS.
-* **Layers 3 -> 0:** Private `RealmID` | `ObjectKind 0x02` (`STREAM_MANIFEST` with multi-parent `PrevRoots[]` DAGs and `COMPACTION_CHECKPOINT` for bounded GC) | `LAN-QUIC` / `PQ-mTLS`.
-
-### Trace 4: Regional Hybrid Media & Creator Streaming (Paywall / Sponsor-Funded)
-* **Layer 6:** Cross-platform player filters content via generic `core.descriptor/v1` attributes (`media_type`, `byte_size`, custom `duration_ms`), renders app-curated ratings, decrypts publisher-encrypted segments via Layer 6 entitlement KMS, and switches bitrates dynamically.
-* **Layer 5:** Cost Router prefers company-owned zero-cost nodes first, then free peers, then lowest-cost regional Edge Seeders; on user scrub, aborts old ranges instantly via QUIC `STOP_SENDING (ERR_RANGE_CANCELLED)`.
-* **Layer 4:** `4A` Publisher-funded `direct-escrow/v1` (zero consumer crypto UX) + Lane B Pinning SLA bounties verified via `CHALLENGE_PROBE` | `4B` Delegated HTTP Router.
-* **Layers 3 -> 0:** `IntegrityProfile 0x0001` | native `Iroh QUIC` on TV/mobile; `WebTransport + AutoTLS` (with `WSS` fallback) in browsers.
+* **Not a new transport or P2P network:** Compose `iroh` / `quinn`; never rebuild QUIC or UDP hole-punching.
+* **Not a new blockchain, token, or smart-contract escrow:** Settlement is external and referenced opaquely via `SettlementRef`.
+* **Not a mandatory discovery or reputation monopoly:** DHTs, HTTP registries, and reputation engines are swappable Layer 2/3 profiles.
+* **Not in-protocol encryption at rest or DRM:** Callers encrypt sensitive data before hashing; `ContentId` commits to whatever opaque bytes are transferred.

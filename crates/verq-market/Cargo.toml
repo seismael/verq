@@ -1,0 +1,22 @@
+[package]
+name = "verq-market"
+description = "Canonical 4-message CBOR market vocabulary (Quote, RangeRequest, SliceAck, Receipt), native 16 KiB BLAKE3 bao-tree verification, session vouchers, and bounded-credit engine for VERQ."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bao-tree.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+verq-core = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
