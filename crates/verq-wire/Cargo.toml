@@ -1,0 +1,22 @@
+[package]
+name = "verq-wire"
+description = "Deterministic 11-frame binary codec, RLE BITFIELD parser, and AIMD credit-window state machine for VERQ (verq/1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["std"]
+std = ["verq-core/std"]
+fips-strict = ["verq-core/fips-strict"]
+
+[dependencies]
+verq-core.workspace = true
+
+[lints]
+workspace = true

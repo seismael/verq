@@ -1,0 +1,38 @@
+name: Feature or Spec Proposal
+description: Propose a new feature, improvement, or canonical specification change.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Canonical documents under `docs/` require explicit maintainer approval before any modification. Use this template to propose changes clearly.
+  - type: dropdown
+    id: type
+    attributes:
+      label: Proposal Type
+      options:
+        - Implementation feature / enhancement
+        - Canonical doc / SPEC change (requires approval)
+        - ADR proposal
+        - Tooling / CI improvement
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise statement of the problem and proposed solution.
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Protocol Invariants Impact
+      description: Confirm whether this affects any invariant in `AGENTS.md` (zero payload encryption in core, 35B ContentID, PQ wire security, Verify-Before-Ack, FIPS boundary).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Other approaches considered and why they were rejected.

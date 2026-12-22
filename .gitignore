@@ -1,0 +1,48 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local environment & secrets (never commit keys or realm secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
+
+# IDE & editor files
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs, coverage & temporary files
+*.log
+*.tmp
+*.orig
+*.rej
+coverage/
+lcov.info
+*.profraw
+*.profdata
+tarpaulin-report.html
+
+# Node / WebAssembly / Foundry (future Phase 3-4 artifacts)
+node_modules/
+pkg/
+out/
+cache/
+broadcast/
