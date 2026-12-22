@@ -28,6 +28,7 @@ hex = "0.4"
 iroh = "1.7"
 iroh-blobs = "0.105"
 k256 = { version = "0.14", features = ["ecdsa"] }
+memory-stats = "1.2"
 reqwest = { version = "0.13", features = ["json", "blocking"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

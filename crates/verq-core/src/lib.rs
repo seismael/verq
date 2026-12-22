@@ -1,5 +1,5 @@
 //! Core `#![no_std]` domain primitives, normative constants, error codes, and deterministic
-//! credit/accounting state machine for the **VERQ Market Vocabulary** (`verq-market/0.1`).
+//! credit/accounting state machine for the **VERQ Market Vocabulary** (`verq-market/0.1` & `0.2`).
 //!
 //! Zero I/O, zero `unsafe`, and zero heap allocation required.
 
@@ -23,5 +23,5 @@ pub use constants::{
 pub use error::{ContentIdError, ErrorCode};
 pub use types::{
     ContentId, Digest32, IntegrityProfileId, KeyId, Nonce16, ObjectKind, QuoteId, SessionId,
-    compute_cumulative_units, slice_count_for_bytes,
+    compute_cumulative_units, compute_scaled_cumulative_units, slice_count_for_bytes,
 };

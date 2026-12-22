@@ -1,6 +1,6 @@
 //! Live `iroh 1.7` QUIC buyer supporting both in-memory test fetches (`fetch_verified`) and
 //! multi-GB constant-RAM disk-streaming fetches with persistent `.verq.resume` crash checkpoints
-//! (`fetch_verified_to_file`).
+//! (`fetch_verified_to_file`), across both v0.1 per-slice and v0.2 scaled pricing.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -11,7 +11,9 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use verq_core::accounting::{AimdCreditWindow, SessionAccounting};
-use verq_core::{Digest32, Nonce16, SLICE_QUANTUM_BYTES, SessionId, compute_cumulative_units};
+use verq_core::{
+    Digest32, Nonce16, SLICE_QUANTUM_BYTES, SessionId, compute_scaled_cumulative_units,
+};
 use verq_market::bao::{root_bytes_from_content_id, verify_and_decode_slice_range};
 use verq_market::{
     ByteRange, Ed25519Identity, MarketError, Quote, RangeRequest, Receipt, ReceiptBody,
@@ -23,6 +25,10 @@ use crate::wire::{
     write_control_msg,
 };
 use crate::{NodeError, VERQ_MARKET_ALPN};
+
+const fn default_rate_unit_slices() -> u64 {
+    1
+}
 
 /// Output returned after a completed in-memory verified transfer + single net settlement.
 #[derive(Debug, Clone)]
@@ -106,6 +112,8 @@ struct ResumeCheckpoint {
     content_id: Vec<u8>,
     rail: String,
     ask_rate_per_slice: String,
+    #[serde(default = "default_rate_unit_slices")]
+    rate_unit_slices: u64,
     verified_slices: u64,
     verified_bytes: u64,
     billable_units: String,
@@ -194,7 +202,9 @@ impl IrohBuyer {
             quote.body.credit_window.initial_bytes,
             quote.body.credit_window.max_bytes,
         );
-        let mut accounting = SessionAccounting::new(offer.ask_rate_per_slice);
+        let mut accounting =
+            SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices)
+                .map_err(MarketError::from)?;
         let mut verified_output = Vec::with_capacity(total_bytes as usize);
         let mut acks_sent: u64 = 0;
         let mut reconnect_count: u32 = 0;
@@ -247,7 +257,11 @@ impl IrohBuyer {
             let new_bytes = accounting
                 .cumulative_verified_bytes()
                 .saturating_add(verified_batch.len() as u64);
-            let new_units = compute_cumulative_units(new_slices, offer.ask_rate_per_slice);
+            let new_units = compute_scaled_cumulative_units(
+                new_slices,
+                offer.ask_rate_per_slice,
+                offer.rate_unit_slices,
+            );
 
             adapter.authorize_voucher(session_id, new_units)?;
             let delta = accounting
@@ -337,9 +351,11 @@ impl IrohBuyer {
                 || cp.content_id.as_slice() != quote.body.content_id.to_bytes()
                 || cp.rail != req.rail
                 || cp_rate != offer.ask_rate_per_slice
+                || cp.rate_unit_slices != offer.rate_unit_slices
             {
                 return Err(NodeError::ResumeMismatch(
-                    "existing .verq.resume does not match host Quote/ContentId/rail".to_owned(),
+                    "existing .verq.resume does not match host Quote/ContentId/rail/rate"
+                        .to_owned(),
                 ));
             }
 
@@ -354,12 +370,12 @@ impl IrohBuyer {
                     cp.verified_bytes
                 )));
             }
-            // Discard any unverified trailing partial bytes cleanly back to exact verified offset.
             file.set_len(cp.verified_bytes)?;
             file.seek(SeekFrom::Start(cp.verified_bytes))?;
 
-            let resumed_acct = SessionAccounting::resume(
+            let resumed_acct = SessionAccounting::resume_scaled(
                 offer.ask_rate_per_slice,
+                offer.rate_unit_slices,
                 cp.verified_slices,
                 cp.verified_bytes,
                 cp_units,
@@ -389,10 +405,13 @@ impl IrohBuyer {
                 .write(true)
                 .truncate(true)
                 .open(&req.output_path)?;
+            let fresh_acct =
+                SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices)
+                    .map_err(MarketError::from)?;
             (
                 req.session_id,
                 req.buyer_nonce,
-                SessionAccounting::new(offer.ask_rate_per_slice),
+                fresh_acct,
                 [0u8; 32],
                 file,
                 0u64,
@@ -453,7 +472,6 @@ impl IrohBuyer {
                 }
             };
 
-            // Persist verified slice bytes to disk before advancing accounting & sending SliceAck.
             out_file.write_all(&verified_batch)?;
             out_file.flush()?;
 
@@ -461,7 +479,11 @@ impl IrohBuyer {
             let new_bytes = accounting
                 .cumulative_verified_bytes()
                 .saturating_add(verified_batch.len() as u64);
-            let new_units = compute_cumulative_units(new_slices, offer.ask_rate_per_slice);
+            let new_units = compute_scaled_cumulative_units(
+                new_slices,
+                offer.ask_rate_per_slice,
+                offer.rate_unit_slices,
+            );
 
             adapter.authorize_voucher(session_id, new_units)?;
             let delta = accounting
@@ -487,6 +509,7 @@ impl IrohBuyer {
                 content_id: quote.body.content_id.to_bytes().to_vec(),
                 rail: req.rail.clone(),
                 ask_rate_per_slice: offer.ask_rate_per_slice.to_string(),
+                rate_unit_slices: offer.rate_unit_slices,
                 verified_slices: new_slices,
                 verified_bytes: new_bytes,
                 billable_units: new_units.to_string(),
@@ -497,8 +520,6 @@ impl IrohBuyer {
             fs::write(&resume_path, cp_json)?;
         }
 
-        // If caller requested an intentional mid-transfer stop (crash simulation), return cleanly
-        // without finalizing settlement so the next process can resume from `.verq.resume`.
         if accounting.cumulative_verified_slices() < total_slices {
             out_file.sync_data()?;
             active.conn.close(4u8.into(), b"paused_with_checkpoint");

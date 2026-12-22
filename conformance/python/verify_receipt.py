@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Independent Python Gate 5 offline verifier for VERQ Market Vocabulary (verq-market/0.1).
+Independent Python Gate 5 offline verifier for VERQ Market Vocabulary (v0.1 & v0.2).
 
 Verifies:
 1. Byte-for-byte RFC 8949 canonical CBOR parity between Rust ciborium and Python cbor2.
-2. Referenced Quote host_key_id and Ed25519 host_sig over canonical QuoteBody (Gotcha #6).
-3. Receipt-to-Quote linkage (quote_id, content_id, advertised rail, exact amount = slices * rate).
-4. Exact physical 16 KiB slice-to-byte bounds (including 1-byte trailing partial slices).
-5. Mandatory buyer_ack_sig (and optional host_sig) over canonical CBOR of ReceiptBody (Gotcha #1).
+2. QuoteBody schema version (1 or 2), non-inverted validity bounds, and canonical RailOffer
+   key 4 (rate_unit_slices >= 2, v2-only, paid-only) rules.
+3. Referenced Quote host_key_id and Ed25519 host_sig over canonical QuoteBody.
+4. Receipt-to-Quote linkage (quote_id, content_id, advertised rail, exact cumulative ceiling
+   amount = ceil(verified_slices * ask_rate / rate_unit_slices)).
+5. Exact physical 16 KiB slice-to-byte bounds (including 1-byte trailing partial slices).
+6. Mandatory buyer_ack_sig (and optional host_sig) over canonical CBOR of ReceiptBody.
 
 Dependencies: pip install cbor2 cryptography blake3
-Usage:        python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
+Usage:        python conformance/python/verify_receipt.py vectors/gate5_v02_subcent_bundle.cbor
 """
 
 from __future__ import annotations
@@ -44,8 +47,16 @@ def derive_key_id(sig_alg_id: int, raw_pub_key: bytes) -> bytes:
     return h.digest()
 
 
-def verify_bundle(bundle_path: Path) -> None:
-    bundle = cbor2.loads(bundle_path.read_bytes())
+def compute_scaled_cumulative_units(
+    verified_slices: int, ask_rate: int, rate_unit_slices: int
+) -> int:
+    if verified_slices == 0 or ask_rate == 0:
+        return 0
+    return (verified_slices * ask_rate + rate_unit_slices - 1) // rate_unit_slices
+
+
+def verify_bundle_bytes(raw_bundle: bytes) -> str:
+    bundle = cbor2.loads(raw_bundle)
     quote_cbor: bytes = bundle[1]
     receipt_cbor: bytes = bundle[2]
     expected_receipt_body_cbor: bytes = bundle[3]
@@ -70,13 +81,28 @@ def verify_bundle(bundle_path: Path) -> None:
         reencoded_receipt_body == expected_receipt_body_cbor
     ), "ReceiptBody canonical CBOR mismatch between Rust ciborium and Python cbor2"
 
-    # 2. Verify referenced Quote version, validity window, host_key_id, and host_sig.
-    assert quote_body[1] == 1, "Quote.version must equal 1"
+    # 2. Validate QuoteBody version, validity bounds, and canonical v0.2 RailOffer rules.
+    quote_version: int = quote_body[1]
+    assert quote_version in (1, 2), f"Unsupported QuoteBody version: {quote_version}"
+    assert quote_body[4] == SLICE_QUANTUM_BYTES, "Quote.slice_size must be 16384"
+
     validity = quote_body[8]
-    assert validity[2] >= validity[1], "Quote.validity not_after_ms < not_before_ms"
+    assert validity[2] >= validity[1], "Quote validity window is inverted"
+
+    for offer in quote_body[5]:
+        offer_keys = set(offer.keys())
+        assert offer_keys in ({1, 2, 3}, {1, 2, 3, 4}), f"Unexpected RailOffer keys: {offer_keys}"
+        if 4 in offer:
+            assert quote_version == 2, "RailOffer key 4 requires QuoteBody version 2"
+            assert offer[2] > 0, "Free offer (ask_rate == 0) must omit rate_unit_slices"
+            denom = offer[4]
+            assert isinstance(denom, int) and not isinstance(denom, bool) and denom >= 2, (
+                f"Canonical CBOR requires rate_unit_slices >= 2 when key 4 is present, got {denom!r}"
+            )
+
+    # 3. Verify referenced Quote host_key_id and host_sig.
     expected_host_key_id = derive_key_id(ED25519_ALG_ID, host_pubkey_bytes)
     assert quote_body[9] == expected_host_key_id, "Quote.host_key_id mismatch"
-    assert quote_body[4] == SLICE_QUANTUM_BYTES, "Quote.slice_size must be 16384"
 
     host_pk = Ed25519PublicKey.from_public_bytes(host_pubkey_bytes)
     buyer_pk = Ed25519PublicKey.from_public_bytes(buyer_pubkey_bytes)
@@ -84,7 +110,7 @@ def verify_bundle(bundle_path: Path) -> None:
     quote_body_cbor = cbor2.dumps(quote_body, canonical=True)
     host_pk.verify(quote_host_sig, DST_QUOTE_SIG + quote_body_cbor)
 
-    # 3. Verify Receipt-to-Quote linkage and settlement rail math.
+    # 4. Verify Receipt-to-Quote linkage and v0.1/v0.2 scaled ceiling settlement math.
     assert receipt_body[2] == quote_body[2], "Receipt.quote_id != Quote.quote_id"
     assert receipt_body[3] == quote_body[3], "Receipt.content_id != Quote.content_id"
 
@@ -94,7 +120,9 @@ def verify_bundle(bundle_path: Path) -> None:
 
     matching_offers = [offer for offer in quote_body[5] if offer[1] == rail]
     assert matching_offers, f"Receipt rail {rail!r} not advertised in Quote.offers"
-    ask_rate_per_slice: int = matching_offers[0][2]
+    selected_offer = matching_offers[0]
+    ask_rate: int = selected_offer[2]
+    rate_unit_slices: int = selected_offer.get(4, 1)
 
     verified_slices: int = receipt_body[5]
     verified_bytes: int = receipt_body[6]
@@ -102,11 +130,15 @@ def verify_bundle(bundle_path: Path) -> None:
     range_start: int = verified_range[1]
     range_end: int = verified_range[2]
 
-    assert (
-        settled_amount == verified_slices * ask_rate_per_slice
-    ), "Settlement amount != verified_slices * ask_rate_per_slice"
+    expected_amount = compute_scaled_cumulative_units(
+        verified_slices, ask_rate, rate_unit_slices
+    )
+    assert settled_amount == expected_amount, (
+        f"Settlement amount ({settled_amount}) != "
+        f"ceil({verified_slices} * {ask_rate} / {rate_unit_slices}) = {expected_amount}"
+    )
 
-    # 4. Verify physical partial-slice byte bounds and range consistency.
+    # 5. Verify physical partial-slice byte bounds and range consistency.
     assert range_end >= range_start and (range_end - range_start) == verified_bytes, (
         "verified_range length != verified_bytes"
     )
@@ -120,19 +152,24 @@ def verify_bundle(bundle_path: Path) -> None:
             f"[{min_bytes}, {max_bytes}]"
         )
 
-    # 5. Verify mandatory buyer_ack_sig (and optional host_sig) over canonical ReceiptBody.
+    # 6. Verify mandatory buyer_ack_sig (and optional host_sig) over canonical ReceiptBody.
     receipt_preimage = DST_RECEIPT_SIG + reencoded_receipt_body
     buyer_pk.verify(buyer_ack_sig, receipt_preimage)
     if receipt_host_sig is not None:
         host_pk.verify(receipt_host_sig, receipt_preimage)
 
-    print(
+    return (
         f"PASS [Python cbor2 offline verifier]: "
-        f"canonical CBOR byte-identical | rail={rail} | "
-        f"verified_bytes={verified_bytes} | verified_slices={verified_slices} | "
-        f"settled_amount={settled_amount} | buyer_ack_sig=OK | "
-        f"host_sig={'OK' if receipt_host_sig else 'OMITTED'}"
+        f"canonical CBOR byte-identical | quote_v={quote_version} | rail={rail} | "
+        f"rate={ask_rate}/{rate_unit_slices} slices | verified_bytes={verified_bytes} | "
+        f"verified_slices={verified_slices} | settled_amount={settled_amount} | "
+        f"buyer_ack_sig=OK | host_sig={'OK' if receipt_host_sig else 'OMITTED'}"
     )
+
+
+def verify_bundle(bundle_path: Path) -> None:
+    summary = verify_bundle_bytes(bundle_path.read_bytes())
+    print(summary)
 
 
 if __name__ == "__main__":

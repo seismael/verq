@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — `verq-market/0.2` Scaled Sub-Cent Pricing & 5 GiB Release Benchmark
+- **Scaled `RailOffer` Pricing (`verq-market/0.2`, backwards-compatible with `v0.1`):** Added optional `RailOffer` key `4: rate_unit_slices >= 2` (permitted only on `QuoteBody.version = 2` for paid offers; omitted when `1` or free). Enables exact `$0.01–$0.05/GiB` USDC pricing (`20000 / 65536` slices = `$0.02/GiB`).
+- **Overflow-Free Cumulative Ceiling Billing (`verq-core`):** Added `compute_scaled_cumulative_units`, `SessionAccounting::new_scaled`, and `SessionAccounting::resume_scaled` using decomposed `u128` arithmetic guaranteed never to overflow for Tag 2 rates.
+- **CLI Sub-Cent Pricing (`verq-cli`):** Added `--usd-per-gib` and `--rate-unit-slices` flags to `verq host`, backwards-compatible `HostTicket.rate_unit_slices`, and scaled schema reporting in `verq verify`.
+- **5 GiB + 1 B Constant-RAM Release Benchmark (`verq-node/tests/bench_5gib.rs`):** Added ignored release benchmark using `memory-stats` to verify sustained `iroh` QUIC throughput, constant-RAM peak RSS ceiling (`<= 256 MiB` delta), and cold-start crash recovery at 50% with 8 KiB junk truncation.
+- **v0.2 Golden Test Vector:** Added `vectors/gate5_v02_subcent_bundle.cbor` verified byte-for-byte in both Rust (`verq verify`) and Python (`conformance/python/verify_receipt.py`), plus canonical CBOR rejection tests in `five_gates.rs`.
+
 ### Added — Disk Streaming, `verq` CLI & Live x402 v2 EIP-3009 USDC Settlement
 - **`crates/verq-cli` (`verq` binary):** Standalone CLI implementing `verq host`, `verq fetch` (free, local voucher, or live Base Sepolia/Mainnet x402 v2 USDC), and `verq verify` (offline canonical CBOR + optional `--file` 16 KiB Bao root check).
 - **Multi-GB Disk Streaming & Crash Recovery (`verq-node`):** Added `BaoBlob::from_file` (streaming `outboard_post_order` with zero full-file RAM buffering), `HostConfig`/`IrohHost::spawn_with_config` (LAN/static or `iroh` N0 relays), and `IrohBuyer::fetch_verified_to_file` with persistent `.verq.resume` crash checkpoints and partial-tail truncation (`tests/disk_resume_gates.rs`).

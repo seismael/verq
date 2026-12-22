@@ -1,14 +1,17 @@
-//! Automated verification of all 5 Gates (including reconnect exploit defense & CBOR Tag 2 parity)
-//! using native 16 KiB BLAKE3 `bao-tree` (`iroh_blobs::Hash`).
+//! Automated verification of all 5 Gates, reconnect exploit defense, CBOR Tag 2 parity,
+//! and v0.2 scaled sub-cent/GB `RailOffer` pricing + canonical CBOR rejection rules.
 
 use std::sync::mpsc;
 
+use ciborium::value::Value;
 use verq_core::{MAX_UNACKED_RETRIES_PER_WINDOW, SLICE_QUANTUM_BYTES};
+use verq_market::cbor::{cbor_u64, cbor_u128, encode_canonical_value};
 use verq_market::{
     BaoContent, BaoRangeBatch, BuyerSession, CreditWindowParams, Ed25519Identity, HostSession,
     MarketError, Quote, QuoteBody, RailOffer, RangeRequest, Receipt, SessionVoucherAdapter,
     SettlementAdapter, SlaCommitment, SliceAck, ValidityWindow, compute_slice_ack_mac,
-    types::MARKET_SCHEMA_VERSION, verify_quote_offline, verify_receipt_offline,
+    types::{MARKET_SCHEMA_VERSION_V1, MARKET_SCHEMA_VERSION_V2},
+    verify_quote_offline, verify_receipt_offline,
 };
 
 const RAIL_X402_BASE: &str = "x402:eip155:8453:USDC";
@@ -28,22 +31,43 @@ fn build_signed_quote(
     initial_bytes: u32,
     max_bytes: u32,
 ) -> Quote {
+    build_signed_scaled_quote(
+        host_id,
+        content,
+        rate_per_slice,
+        1,
+        initial_bytes,
+        max_bytes,
+    )
+}
+
+fn build_signed_scaled_quote(
+    host_id: &Ed25519Identity,
+    content: &BaoContent,
+    ask_rate: u128,
+    rate_unit_slices: u64,
+    initial_bytes: u32,
+    max_bytes: u32,
+) -> Quote {
+    let version = if rate_unit_slices > 1 {
+        MARKET_SCHEMA_VERSION_V2
+    } else {
+        MARKET_SCHEMA_VERSION_V1
+    };
     let body = QuoteBody {
-        version: MARKET_SCHEMA_VERSION,
+        version,
         quote_id: [0xA1; 16],
         content_id: content.content_id(),
         slice_size: SLICE_QUANTUM_BYTES as u32,
         offers: vec![
-            RailOffer {
-                rail: "none/v1".to_owned(),
-                ask_rate_per_slice: 0,
-                pay_to: vec![],
-            },
-            RailOffer {
-                rail: RAIL_X402_BASE.to_owned(),
-                ask_rate_per_slice: rate_per_slice,
-                pay_to: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            },
+            RailOffer::per_slice("none/v1", 0, vec![]),
+            RailOffer::scaled(
+                RAIL_X402_BASE,
+                ask_rate,
+                vec![0xDE, 0xAD, 0xBE, 0xEF],
+                rate_unit_slices,
+            )
+            .expect("valid offer"),
         ],
         credit_window: CreditWindowParams {
             initial_bytes,
@@ -91,7 +115,6 @@ fn gate1_and_gate2a_corrupt_slice_zero_aborts_with_zero_acks() {
         .expect("range request");
     let mut batch = host.accept_range_request(&req).expect("host serve");
 
-    // Flip 1 bit inside the encoded Bao payload.
     let mid = batch.encoded_bao.len() / 2;
     batch.encoded_bao[mid] ^= 0x01;
 
@@ -130,7 +153,6 @@ fn gate2b_corrupt_final_partial_slice_aborts_without_acking_tail() {
     .expect("buyer");
     let mut adapter = SessionVoucherAdapter::new(RAIL_X402_BASE, 10_000);
 
-    // Batch 1: First 16 full slices verify and ack cleanly.
     let req1 = buyer
         .next_range_request(content.total_slices())
         .expect("batch 1 req");
@@ -142,7 +164,6 @@ fn gate2b_corrupt_final_partial_slice_aborts_without_acking_tail() {
     host.accept_slice_ack(&ack1).expect("host accept ack 1");
     assert_eq!(buyer.acks_sent(), 1);
 
-    // Batch 2: Corrupt the final 1-byte partial slice (index 16).
     let req2 = buyer
         .next_range_request(content.total_slices())
         .expect("batch 2 req");
@@ -211,7 +232,6 @@ fn gate3_bounded_credit_active_refusal_and_ack_counter_mac_protection() {
         })
     );
 
-    // Tampering cumulative_verified_slices on a SliceAck MUST fail MAC check.
     let valid_mac = compute_slice_ack_mac(
         &exporter,
         &req1.session_id,
@@ -261,12 +281,10 @@ fn gate3b_reconnect_cannot_reset_unpaid_credit() {
     host.accept_range_request(&req1).expect("initial 256 KiB");
     assert_eq!(host.credit_window().unpaid_bytes_in_flight(), 262_144);
 
-    // Reconnect without paying/acking: unpaid debt and highest_sent_slice MUST persist.
     host.on_reconnect(exporter2);
     assert_eq!(host.credit_window().unpaid_bytes_in_flight(), 262_144);
     assert_eq!(host.highest_sent_slice(), 16);
 
-    // Requesting NEW slices 16..17 MUST STILL fail closed with CreditLimitExceeded.
     let req_new = RangeRequest {
         start_slice: 16,
         slice_count: 1,
@@ -280,7 +298,6 @@ fn gate3b_reconnect_cannot_reset_unpaid_credit() {
         })
     );
 
-    // Re-requesting unacked slices 0..16 is allowed up to MAX_UNACKED_RETRIES_PER_WINDOW.
     for _ in 0..MAX_UNACKED_RETRIES_PER_WINDOW {
         host.accept_range_request(&req1)
             .expect("bounded unacked retry allowed");
@@ -290,7 +307,6 @@ fn gate3b_reconnect_cannot_reset_unpaid_credit() {
         Err(MarketError::CreditLimitExceeded { .. })
     ));
 
-    // A valid SliceAck bound to exporter2 clears debt and resets retry budget.
     let mac = compute_slice_ack_mac(
         &exporter2,
         &req1.session_id,
@@ -375,7 +391,6 @@ fn gate4a_real_severance_and_exact_resume_64_mib_plus_1_byte() {
     assert_eq!(buyer.resume_start_slice(), 2048);
     assert_eq!(buyer.resume_start_byte(), 2048 * SLICE_QUANTUM_BYTES as u64);
 
-    // Physically sever Connection #1.
     drop(req_rx1);
     drop(batch_tx1);
     assert!(
@@ -389,7 +404,6 @@ fn gate4a_real_severance_and_exact_resume_64_mib_plus_1_byte() {
     );
     assert!(batch_rx1.recv().is_err());
 
-    // Reconnect on Connection #2 with fresh TLS exporter secret.
     host.on_reconnect(exporter_conn2);
     buyer.on_reconnect(exporter_conn2);
     let (req_tx2, req_rx2) = mpsc::channel::<RangeRequest>();
@@ -656,7 +670,6 @@ fn gate5_cbor_tag2_bignum_and_inverted_quote_validity() {
     )
     .expect("Tag 2 offline verification must pass");
 
-    // Inverted Quote validity window MUST fail both offline verification and BuyerSession::new.
     let mut inverted_body = quote.body.clone();
     inverted_body.validity = ValidityWindow {
         not_before_ms: 2_000_000_000_000,
@@ -679,4 +692,174 @@ fn gate5_cbor_tag2_bignum_and_inverted_quote_validity() {
         ),
         Err(MarketError::InvalidField(_))
     ));
+}
+
+/// Gate 5C (v0.2): Sub-cent/GB USDC pricing (`$0.02/GiB` = 20,000 units / 65,536 slices) on
+/// `10 MiB + 1 B` (`641` slices -> exact `196` atomic units) proves zero rounding drift across
+/// a hard mid-transfer reconnect at slice `320`.
+#[test]
+fn gate5_v02_subcent_pricing_and_mid_transfer_resume_parity() {
+    const TOTAL_BYTES: usize = 10 * 1024 * 1024 + 1; // 641 slices
+    const ASK_RATE: u128 = 20_000; // $0.02 in 6-decimal USDC
+    const DENOM: u64 = 65_536; // 1 GiB
+
+    let host_id = Ed25519Identity::from_seed([17u8; 32]);
+    let buyer_id = Ed25519Identity::from_seed([18u8; 32]);
+    let blob = make_deterministic_blob(TOTAL_BYTES);
+    let content = BaoContent::from_bytes(blob.clone()).expect("build 10 MiB + 1 B bao");
+    assert_eq!(content.total_slices(), 641);
+
+    let quote = build_signed_scaled_quote(&host_id, &content, ASK_RATE, DENOM, 262_144, 4_194_304);
+    assert_eq!(quote.body.version, MARKET_SCHEMA_VERSION_V2);
+
+    // Run 1: Split across a hard reconnect at slice 320.
+    let mut host =
+        HostSession::new(quote.clone(), content.clone(), RAIL_X402_BASE, [0x91; 32]).expect("host");
+    let mut buyer = BuyerSession::new(
+        quote.clone(),
+        content.total_bytes(),
+        RAIL_X402_BASE,
+        [0xF1; 16],
+        [0xF2; 16],
+        buyer_id.key_id(),
+        [0x91; 32],
+    )
+    .expect("buyer");
+    let mut adapter = SessionVoucherAdapter::new(RAIL_X402_BASE, 196);
+
+    while buyer.resume_start_slice() < 320 {
+        let mut req = buyer
+            .next_range_request(content.total_slices())
+            .expect("req pre-drop");
+        if req.start_slice + req.slice_count > 320 {
+            req.slice_count = 320 - req.start_slice;
+        }
+        let batch = host.accept_range_request(&req).expect("serve pre-drop");
+        let ack = buyer
+            .ingest_batch(&batch, &mut adapter)
+            .expect("verify pre-drop");
+        host.accept_slice_ack(&ack).expect("host ack pre-drop");
+    }
+
+    assert_eq!(buyer.resume_start_slice(), 320);
+    host.on_reconnect([0x92; 32]);
+    buyer.on_reconnect([0x92; 32]);
+
+    while let Some(req) = buyer.next_range_request(content.total_slices()) {
+        let batch = host.accept_range_request(&req).expect("serve post-drop");
+        let ack = buyer
+            .ingest_batch(&batch, &mut adapter)
+            .expect("verify post-drop");
+        host.accept_slice_ack(&ack).expect("host ack post-drop");
+    }
+
+    let mut receipt = buyer
+        .finalize_receipt(&buyer_id, &mut adapter)
+        .expect("finalize v0.2 receipt");
+    host_id
+        .countersign_receipt_as_host(&mut receipt)
+        .expect("countersign v0.2 receipt");
+
+    assert_eq!(adapter.settlement_tx_count(), 1);
+    assert_eq!(receipt.body.verified_slices, 641);
+    assert_eq!(receipt.body.verified_bytes, TOTAL_BYTES as u64);
+    assert_eq!(receipt.body.settlement_ref.amount, 196);
+    assert_eq!(buyer.verified_output(), blob.as_slice());
+
+    // Canonical CBOR roundtrip + offline verification.
+    let quote_cbor = quote.encode_canonical().expect("encode v2 quote");
+    let decoded_quote = Quote::decode_canonical(&quote_cbor).expect("decode v2 quote");
+    assert_eq!(decoded_quote, quote);
+    verify_receipt_offline(
+        &decoded_quote,
+        &receipt,
+        &host_id.public_key_bytes(),
+        &buyer_id.public_key_bytes(),
+    )
+    .expect("v0.2 offline verification must pass");
+}
+
+/// Gate 5D (v0.2): Canonical CBOR & schema rejection tests for `RailOffer` key `4`.
+#[test]
+fn gate5_v02_canonical_cbor_rejection_rules() {
+    let host_id = Ed25519Identity::from_seed([19u8; 32]);
+    let content =
+        BaoContent::from_bytes(make_deterministic_blob(SLICE_QUANTUM_BYTES)).expect("content");
+    let valid_v2 =
+        build_signed_scaled_quote(&host_id, &content, 20_000, 65_536, 262_144, 4_194_304);
+
+    // Helper to build raw Quote CBOR with a hand-crafted RailOffer map & QuoteBody version.
+    let build_raw_quote_cbor = |version: u64, offer_val: Value| -> Vec<u8> {
+        let mut body_val = valid_v2.body.to_cbor_value();
+        if let Value::Map(ref mut entries) = body_val {
+            entries[0].1 = cbor_u64(version);
+            entries[4].1 = Value::Array(vec![offer_val]);
+        }
+        let quote_val = Value::Map(vec![
+            (cbor_u64(1), body_val),
+            (cbor_u64(2), Value::Bytes(vec![0u8; 64])),
+        ]);
+        encode_canonical_value(&quote_val).expect("encode raw cbor")
+    };
+
+    // 1. Key 4 present with value 0 -> rejected.
+    let bad_zero = Value::Map(vec![
+        (cbor_u64(1), Value::Text(RAIL_X402_BASE.to_owned())),
+        (cbor_u64(2), cbor_u128(20_000)),
+        (cbor_u64(3), Value::Bytes(vec![0xAA])),
+        (cbor_u64(4), cbor_u64(0)),
+    ]);
+    assert!(matches!(
+        Quote::decode_canonical(&build_raw_quote_cbor(MARKET_SCHEMA_VERSION_V2, bad_zero)),
+        Err(MarketError::InvalidCbor(_))
+    ));
+
+    // 2. Key 4 present with value 1 (non-canonical default) -> rejected.
+    let bad_one = Value::Map(vec![
+        (cbor_u64(1), Value::Text(RAIL_X402_BASE.to_owned())),
+        (cbor_u64(2), cbor_u128(20_000)),
+        (cbor_u64(3), Value::Bytes(vec![0xAA])),
+        (cbor_u64(4), cbor_u64(1)),
+    ]);
+    assert!(matches!(
+        Quote::decode_canonical(&build_raw_quote_cbor(MARKET_SCHEMA_VERSION_V2, bad_one)),
+        Err(MarketError::InvalidCbor(_))
+    ));
+
+    // 3. Key 4 present (>= 2) on a version = 1 quote -> rejected.
+    let bad_v1_scaled = Value::Map(vec![
+        (cbor_u64(1), Value::Text(RAIL_X402_BASE.to_owned())),
+        (cbor_u64(2), cbor_u128(20_000)),
+        (cbor_u64(3), Value::Bytes(vec![0xAA])),
+        (cbor_u64(4), cbor_u64(65_536)),
+    ]);
+    assert!(matches!(
+        Quote::decode_canonical(&build_raw_quote_cbor(
+            MARKET_SCHEMA_VERSION_V1,
+            bad_v1_scaled
+        )),
+        Err(MarketError::InvalidField(_))
+    ));
+
+    // 4. Key 4 present (>= 2) on a free offer (ask_rate == 0) -> rejected.
+    let bad_free_scaled = Value::Map(vec![
+        (cbor_u64(1), Value::Text("none/v1".to_owned())),
+        (cbor_u64(2), cbor_u128(0)),
+        (cbor_u64(3), Value::Bytes(vec![])),
+        (cbor_u64(4), cbor_u64(65_536)),
+    ]);
+    assert!(matches!(
+        Quote::decode_canonical(&build_raw_quote_cbor(
+            MARKET_SCHEMA_VERSION_V2,
+            bad_free_scaled
+        )),
+        Err(MarketError::InvalidCbor(_))
+    ));
+
+    // Constructor & encode_canonical guards also fail closed before signing.
+    assert!(RailOffer::scaled(RAIL_X402_BASE, 20_000, vec![], 0).is_err());
+    assert!(RailOffer::scaled("none/v1", 0, vec![], 65_536).is_err());
+    let mut bad_body = valid_v2.body.clone();
+    bad_body.version = MARKET_SCHEMA_VERSION_V1;
+    assert!(bad_body.encode_canonical().is_err());
 }

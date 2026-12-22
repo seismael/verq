@@ -1,4 +1,4 @@
-//! Core fixed-size identity, content-addressing, and billing arithmetic primitives
+//! Core fixed-size identity, content-addressing, and overflow-free billing arithmetic primitives
 //! (`docs/MARKET_SPEC.md §2.2`).
 
 use crate::constants::SLICE_QUANTUM_BYTES;
@@ -23,11 +23,11 @@ pub type Nonce16 = [u8; 16];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum IntegrityProfileId {
-    /// v0.1 mandatory: 16 KiB BLAKE3 `bao-tree` (`BlockSize::from_chunk_log(4)`, `iroh_blobs::Hash`).
+    /// v0.1/v0.2 mandatory: 16 KiB BLAKE3 `bao-tree` (`BlockSize::from_chunk_log(4)`, `iroh_blobs::Hash`).
     Blake3Bao4 = 0x0001,
-    /// Reserved v2 commercial FIPS 140-3 profile: 16 KiB SHA-256 Merkle tree.
+    /// Reserved commercial FIPS 140-3 profile: 16 KiB SHA-256 Merkle tree.
     Sha256Merkle16k = 0x0002,
-    /// Reserved v2 CNSA 2.0 profile: 16 KiB SHA-384 Merkle tree.
+    /// Reserved CNSA 2.0 profile: 16 KiB SHA-384 Merkle tree.
     Sha384Merkle16k = 0x0003,
 }
 
@@ -123,10 +123,33 @@ impl ContentId {
     }
 }
 
-/// Computes `cumulative_billable_units = verified_slices * ask_rate_per_slice` (saturating).
+/// v0.1 per-slice billing helper: `verified_slices * ask_rate_per_slice` (equivalent to `rate_unit_slices = 1`).
 #[must_use]
 pub const fn compute_cumulative_units(verified_slices: u64, ask_rate_per_slice: u128) -> u128 {
-    (verified_slices as u128).saturating_mul(ask_rate_per_slice)
+    compute_scaled_cumulative_units(verified_slices, ask_rate_per_slice, 1)
+}
+
+/// Overflow-free v0.2 cumulative ceiling billing:
+/// `ceil(verified_slices * ask_rate / rate_unit_slices)`.
+///
+/// Decomposes `ask_rate = q_r * d + r_r` (`r_r <= d - 1`). Because `s <= u64::MAX` and
+/// `r_r <= u64::MAX - 1`, `s * r_r + (d - 1) <= 2^128 - 2^65 < u128::MAX` never overflows.
+#[must_use]
+pub const fn compute_scaled_cumulative_units(
+    verified_slices: u64,
+    ask_rate: u128,
+    rate_unit_slices: u64,
+) -> u128 {
+    if verified_slices == 0 || ask_rate == 0 || rate_unit_slices == 0 {
+        return 0;
+    }
+    let d = rate_unit_slices as u128;
+    let s = verified_slices as u128;
+    let q_r = ask_rate / d;
+    let r_r = ask_rate % d;
+    let base = s.saturating_mul(q_r);
+    let rem_ceil = (s * r_r).div_ceil(d);
+    base.saturating_add(rem_ceil)
 }
 
 /// Returns the number of 16 KiB slices required to represent `total_bytes` (including a trailing partial slice).
@@ -171,17 +194,41 @@ mod tests {
     }
 
     #[test]
-    fn slice_count_and_cumulative_units_math() {
+    fn slice_count_and_scaled_cumulative_units_math() {
         assert_eq!(slice_count_for_bytes(0), 0);
         assert_eq!(slice_count_for_bytes(1), 1);
         assert_eq!(slice_count_for_bytes(16_384), 1);
         assert_eq!(slice_count_for_bytes(16_385), 2);
         assert_eq!(slice_count_for_bytes(64 * 1024 * 1024 + 1), 4097);
 
+        // v0.1 parity (denominator = 1)
         let large_rate = u128::from(u64::MAX) + 42;
         assert_eq!(
             compute_cumulative_units(3, large_rate),
             55_340_232_221_128_654_971
+        );
+
+        // v0.2 sub-cent/GB USDC pricing: $0.02/GiB -> 20_000 atomic units per 65_536 slices
+        assert_eq!(compute_scaled_cumulative_units(0, 20_000, 65_536), 0);
+        assert_eq!(compute_scaled_cumulative_units(1, 20_000, 65_536), 1); // ceiling prevents $0 micro-sessions
+        assert_eq!(compute_scaled_cumulative_units(641, 20_000, 65_536), 196); // 10 MiB + 1 B
+        assert_eq!(
+            compute_scaled_cumulative_units(327_680, 20_000, 65_536),
+            100_000
+        ); // exact 5 GiB = $0.10
+        assert_eq!(
+            compute_scaled_cumulative_units(327_681, 20_000, 65_536),
+            100_001
+        ); // 5 GiB + 1 B
+
+        // Overflow-freedom on extreme u128 Tag 2 rates & u64::MAX bounds
+        assert_eq!(
+            compute_scaled_cumulative_units(3, large_rate, 65_536),
+            844_424_930_131_969
+        );
+        assert_eq!(
+            compute_scaled_cumulative_units(u64::MAX, u128::MAX, u64::MAX),
+            u128::MAX
         );
     }
 }

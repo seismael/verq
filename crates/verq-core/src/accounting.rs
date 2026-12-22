@@ -1,15 +1,12 @@
 //! Deterministic AIMD credit-window controller and verified-byte vs. slice-unit accounting
-//! state machine (`docs/MARKET_SPEC.md §5`).
-//!
-//! Provides the single authoritative `#![no_std]` accounting engine shared by `verq-market`
-//! and `verq-node`.
+//! state machine (`docs/MARKET_SPEC.md §5`, supporting v0.1 per-slice and v0.2 scaled pricing).
 
 use crate::constants::{
     DEFAULT_CREDIT_WINDOW_STEP_BYTES, DEFAULT_INITIAL_CREDIT_WINDOW_BYTES,
     DEFAULT_MAX_CREDIT_WINDOW_BYTES, MIN_CREDIT_WINDOW_FLOOR_BYTES, SLICE_QUANTUM_BYTES,
 };
 use crate::error::ErrorCode;
-use crate::types::compute_cumulative_units;
+use crate::types::compute_scaled_cumulative_units;
 
 /// Host-side AIMD credit-window controller bounding unpaid in-flight exposure.
 ///
@@ -117,7 +114,7 @@ pub struct VerifiedAckDelta {
     pub credit_release_bytes: u64,
     /// Newly verified 16 KiB slices (including a final partial slice if verified).
     pub delta_slices: u64,
-    /// Newly owed atomic settlement units (`delta_slices * ask_rate_per_slice`).
+    /// Newly owed atomic settlement units (`delta(ceil(verified_slices * ask_rate / rate_unit_slices))`).
     pub delta_units: u128,
 }
 
@@ -126,40 +123,79 @@ pub struct VerifiedAckDelta {
 ///
 /// Invariants:
 /// - `credit released = actual verified bytes acknowledged`
-/// - `units owed = verified slices * ask_rate_per_slice`
+/// - `units owed = ceil(verified_slices * ask_rate / rate_unit_slices)`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionAccounting {
     ask_rate_per_slice: u128,
+    rate_unit_slices: u64,
     cumulative_verified_slices: u64,
     cumulative_verified_bytes: u64,
     cumulative_units: u128,
 }
 
 impl SessionAccounting {
+    /// Backwards-compatible v0.1 constructor (`rate_unit_slices = 1`).
     #[must_use]
     pub const fn new(ask_rate_per_slice: u128) -> Self {
         Self {
             ask_rate_per_slice,
+            rate_unit_slices: 1,
             cumulative_verified_slices: 0,
             cumulative_verified_bytes: 0,
             cumulative_units: 0,
         }
     }
 
-    /// Reconstructs monotonic accounting state on mid-transfer resumption.
+    /// v0.2 scaled-rate constructor enforcing `rate_unit_slices >= 1` (and `1` when free).
+    pub const fn new_scaled(ask_rate: u128, rate_unit_slices: u64) -> Result<Self, ErrorCode> {
+        if rate_unit_slices == 0 || (ask_rate == 0 && rate_unit_slices != 1) {
+            return Err(ErrorCode::ProtocolViolation);
+        }
+        Ok(Self {
+            ask_rate_per_slice: ask_rate,
+            rate_unit_slices,
+            cumulative_verified_slices: 0,
+            cumulative_verified_bytes: 0,
+            cumulative_units: 0,
+        })
+    }
+
+    /// Backwards-compatible v0.1 resumption constructor (`rate_unit_slices = 1`).
     pub fn resume(
         ask_rate_per_slice: u128,
         last_verified_slices: u64,
         last_verified_bytes: u64,
         last_cumulative_units: u128,
     ) -> Result<Self, ErrorCode> {
+        Self::resume_scaled(
+            ask_rate_per_slice,
+            1,
+            last_verified_slices,
+            last_verified_bytes,
+            last_cumulative_units,
+        )
+    }
+
+    /// Reconstructs monotonic scaled accounting state on mid-transfer resumption.
+    pub fn resume_scaled(
+        ask_rate: u128,
+        rate_unit_slices: u64,
+        last_verified_slices: u64,
+        last_verified_bytes: u64,
+        last_cumulative_units: u128,
+    ) -> Result<Self, ErrorCode> {
+        if rate_unit_slices == 0 || (ask_rate == 0 && rate_unit_slices != 1) {
+            return Err(ErrorCode::ProtocolViolation);
+        }
         validate_slice_byte_bounds(last_verified_slices, last_verified_bytes)?;
-        let expected_units = compute_cumulative_units(last_verified_slices, ask_rate_per_slice);
+        let expected_units =
+            compute_scaled_cumulative_units(last_verified_slices, ask_rate, rate_unit_slices);
         if last_cumulative_units != expected_units {
             return Err(ErrorCode::ProtocolViolation);
         }
         Ok(Self {
-            ask_rate_per_slice,
+            ask_rate_per_slice: ask_rate,
+            rate_unit_slices,
             cumulative_verified_slices: last_verified_slices,
             cumulative_verified_bytes: last_verified_bytes,
             cumulative_units: expected_units,
@@ -169,6 +205,11 @@ impl SessionAccounting {
     #[must_use]
     pub const fn ask_rate_per_slice(&self) -> u128 {
         self.ask_rate_per_slice
+    }
+
+    #[must_use]
+    pub const fn rate_unit_slices(&self) -> u64 {
+        self.rate_unit_slices
     }
 
     #[must_use]
@@ -205,7 +246,11 @@ impl SessionAccounting {
         validate_slice_byte_bounds(delta_slices, delta_bytes)?;
         validate_slice_byte_bounds(new_verified_slices, new_verified_bytes)?;
 
-        let expected_units = compute_cumulative_units(new_verified_slices, self.ask_rate_per_slice);
+        let expected_units = compute_scaled_cumulative_units(
+            new_verified_slices,
+            self.ask_rate_per_slice,
+            self.rate_unit_slices,
+        );
         if reported_cumulative_units != expected_units {
             return Err(ErrorCode::ProtocolViolation);
         }
@@ -291,6 +336,52 @@ mod tests {
     }
 
     #[test]
+    fn scaled_subcent_accounting_resume_has_zero_rounding_drift() {
+        // $0.02/GiB: 20_000 atomic USDC units per 65_536 slices on 10 MiB + 1 B (641 slices)
+        const RATE: u128 = 20_000;
+        const DENOM: u64 = 65_536;
+
+        assert_eq!(
+            SessionAccounting::new_scaled(RATE, 0),
+            Err(ErrorCode::ProtocolViolation)
+        );
+        assert_eq!(
+            SessionAccounting::new_scaled(0, 64),
+            Err(ErrorCode::ProtocolViolation)
+        );
+
+        let mut single_pass = SessionAccounting::new_scaled(RATE, DENOM).expect("scaled");
+        let total_expected = compute_scaled_cumulative_units(641, RATE, DENOM);
+        assert_eq!(total_expected, 196);
+        single_pass
+            .apply_ack(641, 640 * 16_384 + 1, total_expected)
+            .expect("single pass ok");
+
+        // Split across mid-transfer disconnect at slice 320
+        let mut part1 = SessionAccounting::new_scaled(RATE, DENOM).expect("part1");
+        let mid_units = compute_scaled_cumulative_units(320, RATE, DENOM);
+        part1
+            .apply_ack(320, 320 * 16_384, mid_units)
+            .expect("part1 ok");
+
+        let mut resumed = SessionAccounting::resume_scaled(
+            RATE,
+            DENOM,
+            part1.cumulative_verified_slices(),
+            part1.cumulative_verified_bytes(),
+            part1.cumulative_units(),
+        )
+        .expect("resume scaled");
+        let d2 = resumed
+            .apply_ack(641, 640 * 16_384 + 1, total_expected)
+            .expect("part2 ok");
+
+        assert_eq!(resumed.cumulative_units(), single_pass.cumulative_units());
+        assert_eq!(part1.cumulative_units() + d2.delta_units, 196);
+        assert_eq!(d2.credit_release_bytes, 320 * 16_384 + 1);
+    }
+
+    #[test]
     fn partial_slice_credit_and_resume_64_mib_plus_1_byte() {
         const TOTAL_BYTES: u64 = 64 * 1024 * 1024 + 1;
         const HALF_SLICES: u64 = 2048;
@@ -331,7 +422,6 @@ mod tests {
             resumed_win.on_flow_ack(d.credit_release_bytes);
         }
 
-        // Send 1-byte final partial slice + 100 unrelated bytes; final ack MUST release 1 byte only.
         resumed_win.record_sent(1).expect("send 1-byte tail");
         resumed_win.record_sent(100).expect("send unrelated");
         let tail_delta = resumed

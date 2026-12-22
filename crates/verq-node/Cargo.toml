@@ -28,5 +28,8 @@ tokio.workspace = true
 verq-core = { workspace = true, features = ["std"] }
 verq-market.workspace = true
 
+[dev-dependencies]
+memory-stats.workspace = true
+
 [lints]
 workspace = true

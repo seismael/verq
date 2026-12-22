@@ -1,8 +1,5 @@
 //! Live `iroh 1.7` QUIC host serving a disk-backed or memory-backed `BaoBlob` (`iroh_blobs::Hash`)
-//! under single-connection ALPN `verq-market/0`.
-//!
-//! Persists per-session credit windows, `highest_sent_slice`, and retry budgets across hard
-//! QUIC reconnects so disconnecting never resets unpaid host exposure.
+//! under single-connection ALPN `verq-market/0` (supporting v0.1 per-slice & v0.2 scaled offers).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,7 +13,8 @@ use verq_core::accounting::{AimdCreditWindow, SessionAccounting};
 use verq_core::{Digest32, QuoteId, SLICE_QUANTUM_BYTES, SessionId};
 use verq_market::{
     CreditWindowParams, Ed25519Identity, Quote, QuoteBody, RailOffer, RangeRequest, SlaCommitment,
-    SliceAck, ValidityWindow, compute_slice_ack_mac, types::MARKET_SCHEMA_VERSION,
+    SliceAck, ValidityWindow, compute_slice_ack_mac,
+    types::{MARKET_SCHEMA_VERSION_V1, MARKET_SCHEMA_VERSION_V2},
 };
 
 use crate::bao::BaoBlob;
@@ -50,6 +48,7 @@ pub struct HostConfig {
     pub blob: BaoBlob,
     pub rail: String,
     pub ask_rate_per_slice: u128,
+    pub rate_unit_slices: u64,
     pub pay_to: Vec<u8>,
     pub credit_window: CreditWindowParams,
     pub validity: ValidityWindow,
@@ -90,7 +89,7 @@ pub struct IrohHost {
 }
 
 impl IrohHost {
-    /// Convenience loopback spawner retained for automated test suites.
+    /// Convenience loopback spawner retained for v0.1 automated test suites (`rate_unit_slices = 1`).
     pub async fn spawn(
         identity: Ed25519Identity,
         blob: BaoBlob,
@@ -106,6 +105,7 @@ impl IrohHost {
             blob,
             rail: rail.into(),
             ask_rate_per_slice,
+            rate_unit_slices: 1,
             pay_to,
             credit_window,
             validity: ValidityWindow {
@@ -121,16 +121,24 @@ impl IrohHost {
 
     /// Spawns a live `iroh` QUIC host configured for local, LAN, or relay-assisted NAT traversal.
     pub async fn spawn_with_config(config: HostConfig) -> Result<Self, NodeError> {
+        let offer = RailOffer::scaled(
+            config.rail,
+            config.ask_rate_per_slice,
+            config.pay_to,
+            config.rate_unit_slices,
+        )?;
+        let version = if offer.rate_unit_slices > 1 {
+            MARKET_SCHEMA_VERSION_V2
+        } else {
+            MARKET_SCHEMA_VERSION_V1
+        };
+
         let quote_body = QuoteBody {
-            version: MARKET_SCHEMA_VERSION,
+            version,
             quote_id: config.quote_id,
             content_id: config.blob.content_id(),
             slice_size: SLICE_QUANTUM_BYTES as u32,
-            offers: vec![RailOffer {
-                rail: config.rail,
-                ask_rate_per_slice: config.ask_rate_per_slice,
-                pay_to: config.pay_to,
-            }],
+            offers: vec![offer],
             credit_window: config.credit_window,
             sla: SlaCommitment {
                 min_throughput_bps: 100_000_000,
@@ -407,6 +415,16 @@ fn authorize_range(shared: &HostShared, req: &RangeRequest) -> Result<(), (&'sta
         return Err(("invalid_range", "slice range out of bounds".to_owned()));
     }
 
+    let initial_accounting =
+        SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices).map_err(
+            |_| {
+                (
+                    "invalid_quote",
+                    "invalid rate_unit_slices in Quote".to_owned(),
+                )
+            },
+        )?;
+
     let mut sessions = shared.sessions.lock().expect("sessions lock");
     let state = sessions
         .entry(req.session_id)
@@ -416,7 +434,7 @@ fn authorize_range(shared: &HostShared, req: &RangeRequest) -> Result<(), (&'sta
                 shared.quote.body.credit_window.initial_bytes,
                 shared.quote.body.credit_window.max_bytes,
             ),
-            accounting: SessionAccounting::new(offer.ask_rate_per_slice),
+            accounting: initial_accounting,
             highest_sent_slice: 0,
             unacked_retry_count: 0,
             total_bytes_sent: 0,

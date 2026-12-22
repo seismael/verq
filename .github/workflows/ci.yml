@@ -6,16 +6,13 @@ on:
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
-
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
 jobs:
   rust-and-conformance:
-    name: Rust Gates + Python CBOR Conformance
+    name: Rust Gates + x402 + Python CBOR Conformance
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -32,19 +29,27 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
-      - name: Clippy (strict -D warnings)
+      - name: Clippy (strict -D warnings, compiles ignored 5 GiB bench too)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test workspace (all unit + 5 live iroh QUIC gates)
+      - name: Test workspace (unit, live iroh QUIC, disk resume, x402 facilitator, v0.2 pricing)
         run: cargo test --workspace
 
-      - name: Verify verq-core no_std build & tests
+      - name: Verify verq-core no_std build and tests
         run: |
           cargo check -p verq-core --no-default-features
           cargo test -p verq-core --no-default-features
 
-      - name: Export fresh Gate 5 canonical CBOR vectors
+      - name: Export fresh Gate 5 canonical CBOR vectors (v0.1 + Tag 2 + v0.2 sub-cent)
         run: cargo run -p verq-market --example export_gate5_vector
+
+      - name: Verify all Gate 5 Golden Test Vectors with verq CLI
+        run: |
+          cargo run -p verq-cli -- verify vectors/gate5_bundle.cbor
+          cargo run -p verq-cli -- verify vectors/gate5_tag2_bundle.cbor
+          cargo run -p verq-cli -- verify vectors/gate5_v02_subcent_bundle.cbor
+          cargo run -p verq-cli -- verify vectors/gate5_live_iroh_bundle.cbor
+          cargo run -p verq-cli -- verify vectors/gate5_x402_sepolia_bundle.cbor
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -54,11 +59,10 @@ jobs:
       - name: Install Python conformance dependencies
         run: pip install cbor2 cryptography blake3
 
-      - name: Verify all Gate 5 Golden Test Vectors (CLI + Python)
+      - name: Verify all Gate 5 Golden Test Vectors in Python (cbor2)
         run: |
-          cargo run -p verq-cli -- verify vectors/gate5_bundle.cbor
-          cargo run -p verq-cli -- verify vectors/gate5_x402_sepolia_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor
+          python conformance/python/verify_receipt.py vectors/gate5_v02_subcent_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor
           python conformance/python/verify_receipt.py vectors/gate5_x402_sepolia_bundle.cbor

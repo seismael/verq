@@ -1,4 +1,5 @@
-//! Portable JSON host connection ticket exchanged between `verq host` and `verq fetch`.
+//! Portable JSON host connection ticket exchanged between `verq host` and `verq fetch`
+//! (backwards-compatible with v0.1 tickets omitting `rate_unit_slices`).
 
 use std::error::Error;
 use std::fs;
@@ -6,6 +7,10 @@ use std::path::Path;
 
 use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
+
+const fn default_rate_unit_slices() -> u64 {
+    1
+}
 
 /// Self-contained connection and pricing descriptor emitted by `verq host`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +25,8 @@ pub struct HostTicket {
     pub total_slices: u64,
     pub rail: String,
     pub ask_rate_per_slice: String,
+    #[serde(default = "default_rate_unit_slices")]
+    pub rate_unit_slices: u64,
     pub pay_to_hex: String,
 }
 
@@ -38,6 +45,9 @@ impl HostTicket {
             serde_json::from_str(&raw_json).map_err(|e| format!("invalid HostTicket JSON: {e}"))?;
         if ticket.version != 1 {
             return Err(format!("unsupported ticket version {}", ticket.version).into());
+        }
+        if ticket.rate_unit_slices == 0 {
+            return Err("ticket rate_unit_slices must be >= 1".into());
         }
         Ok(ticket)
     }

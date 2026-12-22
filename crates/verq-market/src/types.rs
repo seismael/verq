@@ -1,8 +1,12 @@
 //! Canonical 4-message VERQ Market Vocabulary (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`)
-//! plus `VerificationBundle` for cross-language Gate 5 conformance testing.
+//! supporting both `v0.1` (per-slice) and `v0.2` (optional `rate_unit_slices` denominator)
+//! `RailOffer` pricing, plus `VerificationBundle` for offline Rust & Python `cbor2` conformance.
 
 use ciborium::value::Value;
-use verq_core::{ContentId, Digest32, KeyId, Nonce16, QuoteId, SLICE_QUANTUM_BYTES, SessionId};
+use verq_core::{
+    ContentId, Digest32, KeyId, Nonce16, QuoteId, SLICE_QUANTUM_BYTES, SessionId,
+    compute_scaled_cumulative_units,
+};
 
 use crate::MarketError;
 use crate::cbor::{
@@ -11,36 +15,137 @@ use crate::cbor::{
     parse_int_key_map, req_field,
 };
 
-/// Current market vocabulary schema version.
-pub const MARKET_SCHEMA_VERSION: u64 = 1;
+/// v0.1 schema version (per-slice pricing only; `RailOffer` omits key `4`).
+pub const MARKET_SCHEMA_VERSION_V1: u64 = 1;
+
+/// v0.2 schema version (allows optional `RailOffer` key `4: rate_unit_slices >= 2`).
+pub const MARKET_SCHEMA_VERSION_V2: u64 = 2;
+
+/// Default backwards-compatible v0.1 schema version alias.
+pub const MARKET_SCHEMA_VERSION: u64 = MARKET_SCHEMA_VERSION_V1;
 
 /// Per-rail pricing offer inside `QuoteBody`.
+///
+/// Canonical CBOR rules:
+/// - `rate_unit_slices == 1` (default) MUST omit key `4` from the CBOR map.
+/// - `rate_unit_slices >= 2` emits key `4`, requires `QuoteBody.version == 2`, and requires
+///   `ask_rate_per_slice > 0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RailOffer {
     pub rail: String,
     pub ask_rate_per_slice: u128,
     pub pay_to: Vec<u8>,
+    pub rate_unit_slices: u64,
 }
 
 impl RailOffer {
+    /// Creates a standard v0.1 per-slice offer (`rate_unit_slices = 1`).
+    #[must_use]
+    pub fn per_slice(rail: impl Into<String>, ask_rate_per_slice: u128, pay_to: Vec<u8>) -> Self {
+        Self {
+            rail: rail.into(),
+            ask_rate_per_slice,
+            pay_to,
+            rate_unit_slices: 1,
+        }
+    }
+
+    /// Creates a v0.2 scaled offer (`ask_rate` atomic units per `rate_unit_slices` 16 KiB slices).
+    pub fn scaled(
+        rail: impl Into<String>,
+        ask_rate: u128,
+        pay_to: Vec<u8>,
+        rate_unit_slices: u64,
+    ) -> Result<Self, MarketError> {
+        let offer = Self {
+            rail: rail.into(),
+            ask_rate_per_slice: ask_rate,
+            pay_to,
+            rate_unit_slices,
+        };
+        let target_version = if rate_unit_slices > 1 {
+            MARKET_SCHEMA_VERSION_V2
+        } else {
+            MARKET_SCHEMA_VERSION_V1
+        };
+        offer.validate(target_version)?;
+        Ok(offer)
+    }
+
+    /// Validates canonical `RailOffer` invariants against `quote_version`.
+    pub fn validate(&self, quote_version: u64) -> Result<(), MarketError> {
+        if self.rate_unit_slices == 0 {
+            return Err(MarketError::InvalidField(
+                "RailOffer.rate_unit_slices must be >= 1",
+            ));
+        }
+        if self.ask_rate_per_slice == 0 && self.rate_unit_slices != 1 {
+            return Err(MarketError::InvalidField(
+                "free RailOffer (ask_rate == 0) must use rate_unit_slices = 1",
+            ));
+        }
+        if quote_version == MARKET_SCHEMA_VERSION_V1 && self.rate_unit_slices != 1 {
+            return Err(MarketError::InvalidField(
+                "QuoteBody v1 forbids RailOffer.rate_unit_slices > 1",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes cumulative billable atomic units for `verified_slices` under this offer.
+    #[must_use]
+    pub const fn compute_units(&self, verified_slices: u64) -> u128 {
+        compute_scaled_cumulative_units(
+            verified_slices,
+            self.ask_rate_per_slice,
+            self.rate_unit_slices,
+        )
+    }
+
     #[must_use]
     pub fn to_cbor_value(&self) -> Value {
-        Value::Map(vec![
+        let mut fields = vec![
             (cbor_u64(1), Value::Text(self.rail.clone())),
             (cbor_u64(2), cbor_u128(self.ask_rate_per_slice)),
             (cbor_u64(3), Value::Bytes(self.pay_to.clone())),
-        ])
+        ];
+        if self.rate_unit_slices > 1 {
+            fields.push((cbor_u64(4), cbor_u64(self.rate_unit_slices)));
+        }
+        Value::Map(fields)
     }
 
     pub fn from_cbor_value(v: &Value) -> Result<Self, MarketError> {
         let map = parse_int_key_map(v)?;
-        if map.len() != 3 {
+        if map.len() != 3 && map.len() != 4 {
             return Err(MarketError::InvalidCbor("unexpected RailOffer field count"));
         }
+        let rail = expect_text(req_field(&map, 1)?)?;
+        let ask_rate_per_slice = expect_u128(req_field(&map, 2)?)?;
+        let pay_to = expect_bytes(req_field(&map, 3)?)?.to_vec();
+
+        let rate_unit_slices = if map.len() == 4 {
+            let denom = expect_u64(req_field(&map, 4)?)?;
+            if denom < 2 {
+                return Err(MarketError::InvalidCbor(
+                    "canonical CBOR requires RailOffer key 4 (rate_unit_slices) >= 2 when present",
+                ));
+            }
+            if ask_rate_per_slice == 0 {
+                return Err(MarketError::InvalidCbor(
+                    "free RailOffer (ask_rate == 0) must omit key 4 (rate_unit_slices)",
+                ));
+            }
+            denom
+        } else {
+            1
+        };
+
         Ok(Self {
-            rail: expect_text(req_field(&map, 1)?)?,
-            ask_rate_per_slice: expect_u128(req_field(&map, 2)?)?,
-            pay_to: expect_bytes(req_field(&map, 3)?)?.to_vec(),
+            rail,
+            ask_rate_per_slice,
+            pay_to,
+            rate_unit_slices,
         })
     }
 }
@@ -150,6 +255,20 @@ pub struct QuoteBody {
 }
 
 impl QuoteBody {
+    /// Validates `QuoteBody` schema version, `slice_size`, and every `RailOffer`.
+    pub fn validate(&self) -> Result<(), MarketError> {
+        if self.version != MARKET_SCHEMA_VERSION_V1 && self.version != MARKET_SCHEMA_VERSION_V2 {
+            return Err(MarketError::InvalidField("unsupported QuoteBody version"));
+        }
+        if self.slice_size as usize != SLICE_QUANTUM_BYTES {
+            return Err(MarketError::InvalidField("slice_size must be 16384"));
+        }
+        for offer in &self.offers {
+            offer.validate(self.version)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_cbor_value(&self) -> Value {
         let offers = self.offers.iter().map(RailOffer::to_cbor_value).collect();
@@ -170,6 +289,7 @@ impl QuoteBody {
     }
 
     pub fn encode_canonical(&self) -> Result<Vec<u8>, MarketError> {
+        self.validate()?;
         encode_canonical_value(&self.to_cbor_value())
     }
 
@@ -179,7 +299,7 @@ impl QuoteBody {
             return Err(MarketError::InvalidCbor("unexpected QuoteBody field count"));
         }
         let version = expect_u64(req_field(&map, 1)?)?;
-        if version != MARKET_SCHEMA_VERSION {
+        if version != MARKET_SCHEMA_VERSION_V1 && version != MARKET_SCHEMA_VERSION_V2 {
             return Err(MarketError::InvalidField("unsupported QuoteBody version"));
         }
         let quote_id = expect_fixed::<16>(req_field(&map, 2)?)?;
@@ -193,7 +313,9 @@ impl QuoteBody {
         let offers_arr = expect_array(req_field(&map, 5)?)?;
         let mut offers = Vec::with_capacity(offers_arr.len());
         for item in offers_arr {
-            offers.push(RailOffer::from_cbor_value(item)?);
+            let offer = RailOffer::from_cbor_value(item)?;
+            offer.validate(version)?;
+            offers.push(offer);
         }
         let credit_window = CreditWindowParams::from_cbor_value(req_field(&map, 6)?)?;
         let sla = SlaCommitment::from_cbor_value(req_field(&map, 7)?)?;
@@ -237,6 +359,7 @@ impl Quote {
     }
 
     pub fn encode_canonical(&self) -> Result<Vec<u8>, MarketError> {
+        self.body.validate()?;
         encode_canonical_value(&self.to_cbor_value())
     }
 
@@ -538,7 +661,7 @@ impl Receipt {
     }
 }
 
-/// Portable verification bundle emitted for Gate 5 Python `cbor2` cross-language verification.
+/// Portable verification bundle emitted for offline `verq verify` and Python `cbor2` conformance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationBundle {
     pub quote_cbor: Vec<u8>,

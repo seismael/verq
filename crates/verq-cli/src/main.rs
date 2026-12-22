@@ -1,5 +1,5 @@
-//! Standalone `verq` CLI binary (`verq host`, `verq fetch`, `verq verify`) with live Base Sepolia
-//! x402 v2 HTTP facilitator settlement support.
+//! Standalone `verq` CLI binary (`verq host`, `verq fetch`, `verq verify`) supporting both
+//! v0.1 per-slice and v0.2 scaled sub-cent/GB pricing (`--rate-unit-slices` / `--usd-per-gib`).
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +14,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use verq_core::{
-    DEFAULT_INITIAL_CREDIT_WINDOW_BYTES, DEFAULT_MAX_CREDIT_WINDOW_BYTES, compute_cumulative_units,
+    DEFAULT_INITIAL_CREDIT_WINDOW_BYTES, DEFAULT_MAX_CREDIT_WINDOW_BYTES,
+    compute_scaled_cumulative_units,
 };
 use verq_market::{
     CreditWindowParams, FreeRailAdapter, Quote, Receipt, SettlementAdapter, ValidityWindow,
@@ -28,11 +29,14 @@ use verq_node::{
 use crate::keys::{load_or_create_identity, random_bytes};
 use crate::ticket::HostTicket;
 
+/// Number of 16 KiB VERQ slices in exactly 1 GiB (`1_073_741_824 / 16_384`).
+const SLICES_PER_GIB: u64 = 65_536;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "verq",
     version,
-    about = "VERQ (verq-market/0.1) — Verifiable Exchange & Retrieval CLI over iroh QUIC"
+    about = "VERQ (verq-market/0.2) — Verifiable Exchange & Retrieval CLI over iroh QUIC"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -58,9 +62,17 @@ enum Commands {
         #[arg(long, default_value = "none/v1")]
         rail: String,
 
-        /// Ask price per 16 KiB slice in atomic settlement units (0 = free; USDC uses 6 decimals).
+        /// Ask price in atomic units per `--rate-unit-slices` slices (0 = free).
         #[arg(long, default_value_t = 0)]
         rate: u128,
+
+        /// Pricing denominator in 16 KiB slices (`1` = v0.1 per-slice, `65536` = v0.2 per-GiB).
+        #[arg(long, default_value_t = 1)]
+        rate_unit_slices: u64,
+
+        /// Convenience USD/GiB pricing for 6-decimal USDC rails (e.g. 0.02 -> 20000 / 65536 slices).
+        #[arg(long)]
+        usd_per_gib: Option<f64>,
 
         /// Beneficiary address (20-byte 0x EVM address required for live x402 settlement).
         #[arg(long, default_value = "")]
@@ -162,6 +174,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             relay,
             rail,
             rate,
+            rate_unit_slices,
+            usd_per_gib,
             pay_to,
             initial_window,
             max_window,
@@ -175,6 +189,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 relay,
                 rail,
                 rate,
+                rate_unit_slices,
+                usd_per_gib,
                 pay_to,
                 initial_window,
                 max_window,
@@ -225,6 +241,8 @@ async fn cmd_host(
     relay: bool,
     rail: String,
     rate: u128,
+    rate_unit_slices: u64,
+    usd_per_gib: Option<f64>,
     pay_to: String,
     initial_window: u32,
     max_window: u32,
@@ -232,6 +250,9 @@ async fn cmd_host(
     key: Option<PathBuf>,
     ticket_out: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
+    let (effective_rate, effective_denom) =
+        resolve_host_pricing(rate, rate_unit_slices, usd_per_gib)?;
+
     let start = Instant::now();
     eprintln!("Indexing {} with 16 KiB BLAKE3 bao-tree...", file.display());
     let blob = BaoBlob::from_file(&file)?;
@@ -267,7 +288,8 @@ async fn cmd_host(
         quote_id,
         blob,
         rail: rail.clone(),
-        ask_rate_per_slice: rate,
+        ask_rate_per_slice: effective_rate,
+        rate_unit_slices: effective_denom,
         pay_to: pay_to_bytes.clone(),
         credit_window: CreditWindowParams {
             initial_bytes: initial_window,
@@ -290,7 +312,8 @@ async fn cmd_host(
         total_bytes,
         total_slices,
         rail: rail.clone(),
-        ask_rate_per_slice: rate.to_string(),
+        ask_rate_per_slice: effective_rate.to_string(),
+        rate_unit_slices: effective_denom,
         pay_to_hex: hex::encode(&pay_to_bytes),
     };
 
@@ -304,6 +327,8 @@ async fn cmd_host(
         fs::write(out_path, &ticket_json)?;
     }
 
+    let total_units =
+        compute_scaled_cumulative_units(total_slices, effective_rate, effective_denom);
     println!("VERQ Host Ready (indexed in {:.2}s)", elapsed.as_secs_f64());
     println!(
         "  File         : {} ({} bytes, {} slices)",
@@ -311,12 +336,12 @@ async fn cmd_host(
         total_bytes,
         total_slices
     );
+    println!("  Quote Schema : v{}", host.quote().body.version);
     println!("  iroh Hash    : {iroh_hash}");
     println!("  ContentId    : {}", hex::encode(content_id.to_bytes()));
     println!("  Host PubKey  : {}", hex::encode(host.public_key_bytes()));
     println!(
-        "  Rail / Ask   : {rail} @ {rate} units/slice (total {} units)",
-        compute_cumulative_units(total_slices, rate)
+        "  Rail / Ask   : {rail} @ {effective_rate} units / {effective_denom} slices (total {total_units} units)"
     );
     if !pay_to_bytes.is_empty() {
         println!("  Pay To       : 0x{}", hex::encode(&pay_to_bytes));
@@ -339,6 +364,34 @@ async fn cmd_host(
     Ok(())
 }
 
+fn resolve_host_pricing(
+    rate: u128,
+    rate_unit_slices: u64,
+    usd_per_gib: Option<f64>,
+) -> Result<(u128, u64), Box<dyn Error>> {
+    if let Some(price) = usd_per_gib {
+        if rate != 0 || rate_unit_slices != 1 {
+            return Err("do not combine --usd-per-gib with --rate or --rate-unit-slices".into());
+        }
+        if !price.is_finite() || price < 0.0 {
+            return Err("--usd-per-gib must be a finite non-negative number".into());
+        }
+        let atomic_usdc = (price * 1_000_000.0).round() as u128;
+        if atomic_usdc == 0 {
+            return Ok((0, 1));
+        }
+        return Ok((atomic_usdc, SLICES_PER_GIB));
+    }
+
+    if rate_unit_slices == 0 {
+        return Err("--rate-unit-slices must be >= 1".into());
+    }
+    if rate == 0 && rate_unit_slices != 1 {
+        return Err("free quotes (--rate 0) must use --rate-unit-slices 1".into());
+    }
+    Ok((rate, rate_unit_slices))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_fetch(
     ticket_arg: String,
@@ -359,7 +412,8 @@ async fn cmd_fetch(
     let rail = rail_override.unwrap_or_else(|| ticket.rail.clone());
     let ask_rate = ticket.ask_rate_u128()?;
     let pay_to = ticket.pay_to_bytes()?;
-    let quoted_total = compute_cumulative_units(ticket.total_slices, ask_rate);
+    let quoted_total =
+        compute_scaled_cumulative_units(ticket.total_slices, ask_rate, ticket.rate_unit_slices);
     let cap = deposit_cap.unwrap_or(quoted_total);
 
     let facilitator_url =
@@ -373,7 +427,7 @@ async fn cmd_fetch(
     let buyer_nonce = random_bytes::<16>()?;
 
     let mut free_adapter = FreeRailAdapter::default();
-    let mut voucher_adapter =
+    let mut mock_voucher_adapter =
         TestnetSettlementHook::new(rail.clone(), pay_to.clone(), cap, random_bytes::<32>()?);
     let mut live_x402_adapter: Option<X402FacilitatorAdapter> = None;
 
@@ -403,7 +457,7 @@ async fn cmd_fetch(
     } else if rail == "none/v1" && ask_rate == 0 {
         &mut free_adapter
     } else {
-        &mut voucher_adapter
+        &mut mock_voucher_adapter
     };
 
     let start = Instant::now();
@@ -532,8 +586,17 @@ fn cmd_verify(bundle_path: &Path, file_path: Option<&Path>) -> Result<(), Box<dy
         file_status = "OK (16 KiB Bao root + size match)";
     }
 
+    let offer = quote
+        .body
+        .find_offer(&receipt.body.settlement_ref.rail)
+        .expect("verified offer exists");
+
     println!("PASS [verq offline verifier]");
     println!("  Bundle       : {}", bundle_path.display());
+    println!(
+        "  Quote Schema : v{} ({}/{} slices)",
+        quote.body.version, offer.ask_rate_per_slice, offer.rate_unit_slices
+    );
     println!(
         "  ContentId    : {}",
         hex::encode(receipt.body.content_id.to_bytes())

@@ -1,6 +1,6 @@
 # Contributing to VERQ
 
-Thank you for your interest in contributing to **VERQ** (*Verifiable Exchange & Retrieval Market Protocol*, `verq-market/0.1`).
+Thank you for your interest in contributing to **VERQ** (*Verifiable Exchange & Retrieval Market Protocol*, `verq-market/0.2`).
 
 Please read [`AGENTS.md`](./AGENTS.md), [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), and [`docs/MARKET_SPEC.md`](./docs/MARKET_SPEC.md) before submitting code or specification proposals.
 
@@ -34,10 +34,10 @@ at your option. Unless explicitly stated otherwise, any contribution intentional
 
 ### Workspace Layout (4 Crates)
 
-- `crates/verq-core` — `#![no_std]` domain primitives, `ContentId`, `ErrorCode`, `AimdCreditWindow`, and `SessionAccounting` (`#![forbid(unsafe_code)]`)
-- `crates/verq-market` — 4-message canonical CBOR codec (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`), `VerificationBundle`, native 16 KiB BLAKE3 `bao-tree` verification, Ed25519 signing/verification, `SliceAck` all-counter MACs, and `SettlementAdapter` (`#![forbid(unsafe_code)]`)
-- `crates/verq-node` — Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster, disk-streaming resumable buyer (`BaoBlob::from_file`, `fetch_verified_to_file`, `.verq.resume`), shared `Connection::export_keying_material()`, persistent reconnect debt tracking, and live x402 v2 HTTP facilitator + EIP-3009 USDC settlement (`x402.rs`) (`#![forbid(unsafe_code)]`)
-- `crates/verq-cli` — Standalone `verq` binary (`verq host`, `verq fetch`, `verq verify`) (`#![forbid(unsafe_code)]`)
+- `crates/verq-core` — `#![no_std]` domain primitives, `ContentId`, `ErrorCode`, overflow-free scaled billing (`compute_scaled_cumulative_units`), `AimdCreditWindow`, and `SessionAccounting` (`#![forbid(unsafe_code)]`)
+- `crates/verq-market` — 4-message canonical CBOR codec (`Quote` v1/v2 with optional `RailOffer` key `4: rate_unit_slices`, `RangeRequest`, `SliceAck`, `Receipt`), `VerificationBundle`, native 16 KiB BLAKE3 `bao-tree` verification, Ed25519 signing/verification, `SliceAck` all-counter MACs, and `SettlementAdapter` (`#![forbid(unsafe_code)]`)
+- `crates/verq-node` — Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster, disk-streaming resumable buyer (`BaoBlob::from_file`, `fetch_verified_to_file`, `.verq.resume`), shared `Connection::export_keying_material()`, persistent reconnect debt tracking, live x402 v2 HTTP facilitator + EIP-3009 USDC settlement (`x402.rs`), and ignored `5 GiB + 1 B` release benchmark (`tests/bench_5gib.rs`) (`#![forbid(unsafe_code)]`)
+- `crates/verq-cli` — Standalone `verq` binary (`verq host` with `--usd-per-gib` / `--rate-unit-slices`, `verq fetch`, `verq verify`) (`#![forbid(unsafe_code)]`)
 
 ## Mandatory Verification Suite
 
@@ -51,9 +51,13 @@ cargo check -p verq-core --no-default-features
 cargo test -p verq-core --no-default-features
 cargo run -p verq-market --example export_gate5_vector
 cargo run -p verq-cli -- verify vectors/gate5_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_tag2_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_v02_subcent_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_live_iroh_bundle.cbor
 cargo run -p verq-cli -- verify vectors/gate5_x402_sepolia_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor
+python conformance/python/verify_receipt.py vectors/gate5_v02_subcent_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_x402_sepolia_bundle.cbor
 ```

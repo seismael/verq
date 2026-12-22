@@ -1,16 +1,10 @@
 //! Sequential batched Host & Buyer sessions backed by native 16 KiB BLAKE3 `bao-tree` proofs
-//! (`iroh_blobs::Hash`) and `verq_core::accounting`.
-//!
-//! Enforces:
-//! - Host exposure cap on `RangeRequest` acceptance with active refusal (`CreditLimitExceeded`).
-//! - Persistent reconnect debt tracking (`on_reconnect` never resets unpaid in-flight bytes or
-//!   `highest_sent_slice`; unacked retries capped at `MAX_UNACKED_RETRIES_PER_WINDOW`).
-//! - Buyer verify-before-ack and exact slice-boundary resumption (`resume_start = cumulative_verified_bytes`).
+//! (`iroh_blobs::Hash`) and `verq_core::accounting` (v0.1 per-slice & v0.2 scaled pricing).
 
 use verq_core::accounting::{AimdCreditWindow, SessionAccounting, VerifiedAckDelta};
 use verq_core::{
     Digest32, KeyId, MAX_UNACKED_RETRIES_PER_WINDOW, Nonce16, SLICE_QUANTUM_BYTES, SessionId,
-    compute_cumulative_units,
+    compute_scaled_cumulative_units,
 };
 
 use crate::MarketError;
@@ -50,6 +44,7 @@ impl HostSession {
         selected_rail: impl Into<String>,
         tls_exporter_secret: [u8; 32],
     ) -> Result<Self, MarketError> {
+        quote.body.validate()?;
         if content.content_id() != quote.body.content_id {
             return Err(MarketError::InvalidField(
                 "BaoContent ContentId does not match Quote",
@@ -65,7 +60,8 @@ impl HostSession {
             quote.body.credit_window.initial_bytes,
             quote.body.credit_window.max_bytes,
         );
-        let accounting = SessionAccounting::new(offer.ask_rate_per_slice);
+        let accounting =
+            SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices)?;
 
         Ok(Self {
             quote,
@@ -152,7 +148,6 @@ impl HostSession {
             ));
         }
 
-        // Re-requesting unacked slices consumes the bounded retry budget without adding new debt.
         if req.start_slice < self.highest_sent_slice {
             if self.unacked_retry_count >= MAX_UNACKED_RETRIES_PER_WINDOW {
                 return Err(MarketError::CreditLimitExceeded {
@@ -165,7 +160,6 @@ impl HostSession {
             self.unacked_retry_count += 1;
         }
 
-        // Charge ONLY new slices beyond highest_sent_slice against the persistent credit window.
         let new_start = req.start_slice.max(self.highest_sent_slice);
         let new_bytes = if end_slice > new_start {
             self.content
@@ -261,6 +255,7 @@ impl BuyerSession {
         buyer_key_id: KeyId,
         tls_exporter_secret: [u8; 32],
     ) -> Result<Self, MarketError> {
+        quote.body.validate()?;
         if quote.body.validity.not_after_ms < quote.body.validity.not_before_ms {
             return Err(MarketError::InvalidField(
                 "Quote validity window is inverted (not_after_ms < not_before_ms)",
@@ -276,7 +271,8 @@ impl BuyerSession {
             quote.body.credit_window.initial_bytes,
             quote.body.credit_window.max_bytes,
         );
-        let accounting = SessionAccounting::new(offer.ask_rate_per_slice);
+        let accounting =
+            SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices)?;
 
         Ok(Self {
             quote,
@@ -392,7 +388,11 @@ impl BuyerSession {
             .accounting
             .cumulative_verified_bytes()
             .saturating_add(verified_bytes.len() as u64);
-        let new_units = compute_cumulative_units(new_slices, self.accounting.ask_rate_per_slice());
+        let new_units = compute_scaled_cumulative_units(
+            new_slices,
+            self.accounting.ask_rate_per_slice(),
+            self.accounting.rate_unit_slices(),
+        );
 
         adapter.authorize_voucher(self.session_id, new_units)?;
 

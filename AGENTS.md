@@ -6,14 +6,14 @@ This file is the single source of truth for AI coding agents and human contribut
 
 ## 1. Project Identity & Locked v0.1 Scope
 
-**VERQ (`verq-market/0.1`)** is a standardized, rail-agnostic, wire-level **market vocabulary** for free (`ask = 0`) and paid (`ask > 0`) verifiable bulk data exchange.
+**VERQ (`verq-market/0.2`)** is a standardized, rail-agnostic, wire-level **market vocabulary** for free (`ask = 0`) and paid (`ask > 0`, including exact sub-cent/GiB scaled rates) verifiable bulk data exchange.
 
 * **Canonical Docs:** `docs/ARCHITECTURE.md` (why & what) and `docs/MARKET_SPEC.md` (normative wire spec). Keep `docs/`, `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `AGENTS.md` **strictly aligned** with every approved architectural, wire, CLI, or verification change—never leave stale crate lists, commands, or outdated behavior behind. Any breaking or normative change to `docs/` or `AGENTS.md` requires explicit user approval first.
 * **Active v0.1 Workspace (4 Crates):**
-  * `crates/verq-core` (`#![no_std]`): Domain primitives, error registry, `AimdCreditWindow`, `SessionAccounting`, `VerifiedAckDelta`.
-  * `crates/verq-market`: 4 canonical CBOR messages (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`), native 16 KiB BLAKE3 `bao-tree` verification, offline `Quote`+`Receipt` verification, and rail-agnostic `SettlementAdapter`.
-  * `crates/verq-node`: Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster and disk-streaming resumable buyer (`ALPN = "verq-market/0"`, `.verq.resume`), shared `Connection::export_keying_material()`, persistent reconnect ledger, and live x402 v2 HTTP facilitator + EIP-3009 USDC settlement (`x402.rs`).
-  * `crates/verq-cli`: Standalone `verq` binary (`verq host`, `verq fetch`, `verq verify`).
+  * `crates/verq-core` (`#![no_std]`): Domain primitives, error registry, overflow-free scaled billing (`compute_scaled_cumulative_units`), `AimdCreditWindow`, `SessionAccounting`, `VerifiedAckDelta`.
+  * `crates/verq-market`: 4 canonical CBOR messages (`Quote` v1/v2 with optional `RailOffer` key `4: rate_unit_slices`, `RangeRequest`, `SliceAck`, `Receipt`), native 16 KiB BLAKE3 `bao-tree` verification, offline `Quote`+`Receipt` verification, and rail-agnostic `SettlementAdapter`.
+  * `crates/verq-node`: Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster and disk-streaming resumable buyer (`ALPN = "verq-market/0"`, `.verq.resume`), shared `Connection::export_keying_material()`, persistent reconnect ledger, live x402 v2 HTTP facilitator + EIP-3009 USDC settlement (`x402.rs`), and ignored `5 GiB + 1 B` release benchmark (`tests/bench_5gib.rs`).
+  * `crates/verq-cli`: Standalone `verq` binary (`verq host` with `--usd-per-gib` / `--rate-unit-slices`, `verq fetch`, `verq verify`).
 * **Explicitly Out of v0.1 Scope (Do Not Smuggle Back In):**
   * No custom 11-frame binary codec, no custom LEB128 varints, no GREASE TLVs, no `verq-wire` crate.
   * No duplicate custom Merkle tree outside `bao-tree` (`iroh_blobs::Hash`).
@@ -51,11 +51,11 @@ Every PR and test suite MUST uphold all 8 invariants from `docs/MARKET_SPEC.md`:
 2. **Body-Only Signature Preimages:**
    * `Quote.host_sig` signs `DST_QUOTE_SIG || canonical_cbor(QuoteBody)`.
    * `Receipt.buyer_ack_sig` (mandatory) and `Receipt.host_sig` (optional) sign `DST_RECEIPT_SIG || canonical_cbor(ReceiptBody)`. Never sign outer wrappers.
-3. **Mandatory Beneficiary Proof + Offline Quote Linkage:** A `Receipt` without `buyer_ack_sig` is invalid for settlement and reputation. Offline verifiers MUST validate the referenced `Quote` (`version == 1`, `host_key_id`, `host_sig`, `not_after_ms >= not_before_ms`, matching `quote_id` and `content_id`, advertised `rail`, and `amount == verified_slices * ask_rate_per_slice`).
+3. **Mandatory Beneficiary Proof + Offline Quote Linkage:** A `Receipt` without `buyer_ack_sig` is invalid for settlement and reputation. Offline verifiers MUST validate the referenced `Quote` (`version in {1, 2}`, canonical `RailOffer` key `4` rules, `host_key_id`, `host_sig`, `not_after_ms >= not_before_ms`, matching `quote_id` and `content_id`, advertised `rail`, and `amount == ceil(verified_slices * ask_rate / rate_unit_slices)`).
 4. **Verify-Before-Ack:** Buyers MUST verify every 16 KiB `bao-tree` slice (including exact unpadded trailing partial leaves) against `Quote.content_id` before advancing accounting, authorizing a voucher, or sending `SliceAck`. Corrupted slice `0` or corrupted final partial slice MUST emit zero ack advancement.
 5. **Verified Bytes vs. Billable Slices Separation:**
    * Credit released equals **exact verified bytes acknowledged** (a 1-byte tail releases `1` byte, never `16_384`).
-   * Billable atomic units equal `verified_slices * ask_rate_per_slice`.
+   * Billable atomic units equal `ceil(verified_slices * ask_rate / rate_unit_slices)` (overflow-free `u128` cumulative ceiling; `rate_unit_slices = 1` omitted on wire in `v0.1` / `v1`).
 6. **Bounded Host Exposure & Reconnect Debt Persistence:**
    * Host MUST actively refuse (`CreditLimitExceeded`) any `RangeRequest` whose newly transmitted bytes would exceed `AimdCreditWindow::available_credit_bytes()`.
    * Reconnecting MUST NEVER reset `unpaid_bytes_in_flight` or `highest_sent_slice`. Unacked slice retries are capped at `MAX_UNACKED_RETRIES_PER_WINDOW = 2` until a valid `SliceAck` advances verified slices.
@@ -74,9 +74,13 @@ cargo check -p verq-core --no-default-features
 cargo test -p verq-core --no-default-features
 cargo run -p verq-market --example export_gate5_vector
 cargo run -p verq-cli -- verify vectors/gate5_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_tag2_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_v02_subcent_bundle.cbor
+cargo run -p verq-cli -- verify vectors/gate5_live_iroh_bundle.cbor
 cargo run -p verq-cli -- verify vectors/gate5_x402_sepolia_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_tag2_bundle.cbor
+python conformance/python/verify_receipt.py vectors/gate5_v02_subcent_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_live_iroh_bundle.cbor
 python conformance/python/verify_receipt.py vectors/gate5_x402_sepolia_bundle.cbor
 ```

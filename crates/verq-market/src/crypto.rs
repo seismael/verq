@@ -1,16 +1,17 @@
-//! Cryptographic signing, `SliceAck` all-counter MACs, and offline `Quote` + `Receipt` verification.
+//! Cryptographic signing, `SliceAck` all-counter MACs, and offline `Quote` + `Receipt` verification
+//! (supporting both v0.1 per-slice and v0.2 scaled `rate_unit_slices` offers).
 
 use core::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use verq_core::{
-    ContentId, Digest32, KeyId, SLICE_QUANTUM_BYTES, SessionId, compute_cumulative_units,
+    ContentId, Digest32, KeyId, SLICE_QUANTUM_BYTES, SessionId, compute_scaled_cumulative_units,
 };
 
 use crate::MarketError;
 use crate::types::{Quote, QuoteBody, Receipt, ReceiptBody};
 
-/// Algorithm ID for Ed25519 in `verq-market/0.1` (`iroh` alignment).
+/// Algorithm ID for Ed25519 in `verq-market/0.1` & `0.2` (`iroh` alignment).
 pub const ED25519_ALG_ID: u16 = 0x0101;
 
 /// Domain Separation Tags shared verbatim with `conformance/python/verify_receipt.py`.
@@ -113,8 +114,9 @@ impl Ed25519Identity {
     }
 }
 
-/// Offline verification of a host-signed `Quote` (including non-inverted validity bounds).
+/// Offline verification of a host-signed `Quote` (schema invariants, validity bounds, key ID, signature).
 pub fn verify_quote_offline(quote: &Quote, host_pubkey: &[u8; 32]) -> Result<(), MarketError> {
+    quote.body.validate()?;
     if quote.body.validity.not_after_ms < quote.body.validity.not_before_ms {
         return Err(MarketError::InvalidField(
             "Quote validity window is inverted (not_after_ms < not_before_ms)",
@@ -157,11 +159,14 @@ pub fn verify_receipt_offline(
             "Receipt settlement rail not advertised in Quote.offers",
         ))?;
 
-    let expected_amount =
-        compute_cumulative_units(receipt.body.verified_slices, offer.ask_rate_per_slice);
+    let expected_amount = compute_scaled_cumulative_units(
+        receipt.body.verified_slices,
+        offer.ask_rate_per_slice,
+        offer.rate_unit_slices,
+    );
     if receipt.body.settlement_ref.amount != expected_amount {
         return Err(MarketError::CryptoFailed(
-            "Receipt settlement amount does not match verified_slices * ask_rate_per_slice",
+            "Receipt settlement amount does not match ceil(verified_slices * ask_rate / rate_unit_slices)",
         ));
     }
 

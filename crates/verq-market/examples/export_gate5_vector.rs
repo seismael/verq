@@ -1,22 +1,27 @@
-//! Generates canonical Gate 5 Golden Test Vectors (`vectors/gate5_bundle.cbor` and
-//! `vectors/gate5_tag2_bundle.cbor`) using native 16 KiB BLAKE3 `bao-tree` (`iroh_blobs::Hash`)
-//! for independent verification by `conformance/python/verify_receipt.py`.
+//! Generates canonical Gate 5 Golden Test Vectors:
+//! - `vectors/gate5_bundle.cbor` (v0.1 standard USDC per-slice pricing)
+//! - `vectors/gate5_tag2_bundle.cbor` (v0.1 CBOR Tag 2 `u128 > u64::MAX` bignum parity)
+//! - `vectors/gate5_v02_subcent_bundle.cbor` (v0.2 `$0.02/GiB` = 20,000 units / 65,536 slices)
 
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 
-use verq_core::SLICE_QUANTUM_BYTES;
+use verq_core::{SLICE_QUANTUM_BYTES, compute_scaled_cumulative_units};
 use verq_market::{
     BaoContent, BuyerSession, CreditWindowParams, Ed25519Identity, HostSession, QuoteBody,
     RailOffer, SessionVoucherAdapter, SettlementAdapter, SlaCommitment, ValidityWindow,
-    VerificationBundle, types::MARKET_SCHEMA_VERSION, verify_receipt_offline,
+    VerificationBundle,
+    types::{MARKET_SCHEMA_VERSION_V1, MARKET_SCHEMA_VERSION_V2},
+    verify_receipt_offline,
 };
 
+#[allow(clippy::too_many_arguments)]
 fn emit_vector(
     out_path: &Path,
     blob_len: usize,
-    rate_per_slice: u128,
+    ask_rate: u128,
+    rate_unit_slices: u64,
     host_seed: [u8; 32],
     buyer_seed: [u8; 32],
     quote_id: [u8; 16],
@@ -34,17 +39,23 @@ fn emit_vector(
 
     let content = BaoContent::from_bytes(blob)?;
     let total_slices = content.total_slices();
+    let version = if rate_unit_slices > 1 {
+        MARKET_SCHEMA_VERSION_V2
+    } else {
+        MARKET_SCHEMA_VERSION_V1
+    };
 
     let quote = host_id.sign_quote(QuoteBody {
-        version: MARKET_SCHEMA_VERSION,
+        version,
         quote_id,
         content_id: content.content_id(),
         slice_size: SLICE_QUANTUM_BYTES as u32,
-        offers: vec![RailOffer {
-            rail: RAIL.to_owned(),
-            ask_rate_per_slice: rate_per_slice,
-            pay_to: vec![0xCA, 0xFE, 0xBA, 0xBE],
-        }],
+        offers: vec![RailOffer::scaled(
+            RAIL,
+            ask_rate,
+            vec![0xCA, 0xFE, 0xBA, 0xBE],
+            rate_unit_slices,
+        )?],
         credit_window: CreditWindowParams {
             initial_bytes: 262_144,
             max_bytes: 4_194_304,
@@ -71,7 +82,8 @@ fn emit_vector(
         buyer_id.key_id(),
         exporter,
     )?;
-    let mut adapter = SessionVoucherAdapter::new(RAIL, (total_slices as u128) * rate_per_slice);
+    let deposit_cap = compute_scaled_cumulative_units(total_slices, ask_rate, rate_unit_slices);
+    let mut adapter = SessionVoucherAdapter::new(RAIL, deposit_cap);
 
     while let Some(req) = buyer.next_range_request(total_slices) {
         let batch = host.accept_range_request(&req)?;
@@ -100,10 +112,13 @@ fn emit_vector(
 
     fs::write(out_path, bundle.encode_canonical()?)?;
     println!(
-        "Wrote {} ({} verified bytes, {} slices, amount={}, {} net tx)",
+        "Wrote {} (v{}, {} verified bytes, {} slices, rate={}/{}, amount={}, {} net tx)",
         out_path.display(),
+        version,
         receipt.body.verified_bytes,
         receipt.body.verified_slices,
+        ask_rate,
+        rate_unit_slices,
         receipt.body.settlement_ref.amount,
         adapter.settlement_tx_count()
     );
@@ -114,26 +129,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = Path::new("vectors");
     fs::create_dir_all(out_dir)?;
 
-    // Standard USDC vector: 32 full slices + 1-byte trailing slice = 524,289 bytes.
+    // 1. v0.1 Standard USDC vector: 32 full slices + 1-byte trailing slice = 524,289 bytes.
     emit_vector(
         &out_dir.join("gate5_bundle.cbor"),
         32 * SLICE_QUANTUM_BYTES + 1,
         50,
+        1,
         [0x21; 32],
         [0x22; 32],
         [0xA5; 16],
         [0xE1; 16],
     )?;
 
-    // CBOR Tag 2 (u128 > u64::MAX) bignum vector: 2 full slices + 1-byte tail = 32,769 bytes.
+    // 2. v0.1 CBOR Tag 2 (u128 > u64::MAX) bignum vector: 2 full slices + 1-byte tail = 32,769 bytes.
     emit_vector(
         &out_dir.join("gate5_tag2_bundle.cbor"),
         2 * SLICE_QUANTUM_BYTES + 1,
         u128::from(u64::MAX) + 42,
+        1,
         [0x23; 32],
         [0x24; 32],
         [0xA6; 16],
         [0xE3; 16],
+    )?;
+
+    // 3. v0.2 Sub-cent/GB USDC vector: $0.02/GiB (20,000 units / 65,536 slices) on 10 MiB + 1 B (641 slices -> 196 units).
+    emit_vector(
+        &out_dir.join("gate5_v02_subcent_bundle.cbor"),
+        10 * 1024 * 1024 + 1,
+        20_000,
+        65_536,
+        [0x25; 32],
+        [0x26; 32],
+        [0xA7; 16],
+        [0xE4; 16],
     )?;
 
     Ok(())
