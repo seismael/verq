@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- **`verq-market/0.2` scaled pricing:** Added `QuoteBody` field `10` (`total_bytes >= 1`) and optional `RailOffer` field `4` (`rate_unit_slices >= 2` on `version == 2` paid offers) with overflow-free `u128` cumulative ceiling billing (`compute_scaled_cumulative_units`).
+- **Payment-voucher-gated `SliceAck`:** Added optional `SliceAck` field `7` (`payment_voucher`), enforced non-empty on paid rails and omitted on free rails.
+- **Host-side `x402` v2 EIP-3009 settlement:** Added `X402BuyerVoucherAdapter` (single deterministic per-session nonce) and async `X402HostVerifier` (`reqwest::Client` + `rustls`, no `blocking` client, 64-shard per-session voucher state, unilateral ghosting recovery via `settle_session_unilaterally`).
+- **Verification & release suites:** Added `security_and_v02_gates.rs`, `adversarial_iroh_gates.rs`, `gen_negative_vectors.py`, `test_vectors_gate.py`, `vectors/SHA256SUMS.txt`, `vectors/negative/*.cbor`, `.github/workflows/verify-release.yml`, and ignored `5 GiB + 1 B` constant-RAM benchmark (`bench_5gib.rs`).
+
+### Changed
+- **Breaking wire baseline:** Removed unsigned sibling file-length fields from `ControlMessage::Quote`; `QuoteBody::from_cbor_value` now requires 10 fields and is **not** backward-compatible with pre-`total_bytes` `v0.1` quotes. Cross-host-restart `session_id` reuse is unsupported in `v0.2` (`.verq.resume` covers reconnects and same-host crashes).
+- **TLS & session binding:** Bound `iroh::SecretKey` to `Ed25519Identity`, verified `RangeRequest.buyer_key_id` against `derive_key_id(conn.remote_id())`, locked `buyer_nonce` per session, and included `buyer_nonce` in `compute_slice_ack_mac`.
+- **Host concurrency:** Released `shared.sessions` around voucher verification and settlement using `AckInFlightGuard`, `SettleInFlightGuard`, and monotonic re-checks.
+
+### Fixed
+- **Zero blind countersigning:** Validated incoming `Receipt`s against `PersistentHostSession`, last `SliceAck` MAC, settled `SettlementRef`, and `buyer_ack_sig` via `validate_receipt_against_session` before attaching `host_sig`.
+- **Accounting & resume bounds:** Bounded `SliceAck` counters by `highest_sent_slice`, `total_bytes_sent`, and signed `Quote` ceilings (including Phase 3 defense-in-depth re-checks); rejected non-zero `start_slice` on vacant host sessions.
+
 ### Security — `verq-market/0.2` Hardening & Host-Side `x402` Settlement
 - **Signed `QuoteBody.total_bytes` (Key `10`):** Added mandatory `total_bytes >= 1` inside signed `QuoteBody` so out-of-band `Quote`s and offline auditors verify exact full vs. partial transfers (`receipt.body.verified_range.end <= quote.body.total_bytes`).
 - **Host-Side `x402` v2 EIP-3009 Settlement (`verq-node`):** Reversed settlement execution so buyers sign cumulative EIP-3009 authorizations on every paid `SliceAck` (fixed per-session 32-byte `nonce`, `value = cumulative_billable_units`) and the **host** verifies and executes `POST /verify` + `POST /settle`, including unilateral settlement recovery when a buyer ghosts mid-transfer.

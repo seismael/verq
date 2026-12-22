@@ -1,0 +1,12 @@
+{
+  "neg_quote_trailing_bytes.cbor": "c39e6e4c18ce451b8dc172cdaf0a70811e2f9074d58fee7019557a9b957f4118",
+  "neg_cbor_dup_map_key.cbor": "de99b3938ce0d93e313a2fc8faafe50f3e26ff765c6519c1433ef5c7eacd6ea3",
+  "neg_cbor_non_canonical_key_order.cbor": "c95a0535735c52c7f52d1cd22dcc0e9676546a64ee51fc4ce22346b4eaf3e475",
+  "neg_cbor_indefinite_bytes.cbor": "e2266effe984b96229d48a617be18b7ee5cc59e9367ced32c62c102f248b1c82",
+  "neg_cbor_non_minimal_int.cbor": "f95be1ee9b4f48838deee9d8a97e95fedbc25bfd14c666e9dfb1ab5ae83aa09b",
+  "neg_quote_missing_total_bytes.cbor": "ce21e1f40fbf119968fb680bbf1f96ed0a5eee96e0baecefe7cdd16336cd0d2c",
+  "neg_quote_v1_scaled_offer.cbor": "3c92a18ecb09f1c3f3b758f09969fe71ac5839a16589a5385b2bc0b85186e51e",
+  "neg_receipt_bitflip_body.cbor": "b7563ae2b35f6ffce3603c7d44a6e2652ed838e6a482e4436dfd1a8be6b0b34f",
+  "neg_receipt_bitflip_buyer_sig.cbor": "f4782410fba8db21e89058bc95e56158fb30b97331d00a6e0790c3e5535df0cd",
+  "neg_receipt_range_mismatch.cbor": "84445f41a2dcbfaae17e3a982bb4cfc98b6b4577fc4ca8608b896a941895f6d9"
+}

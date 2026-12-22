@@ -11,6 +11,7 @@ use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
@@ -19,8 +20,8 @@ use verq_core::{
     compute_scaled_cumulative_units,
 };
 use verq_market::{
-    CreditWindowParams, FreeRailAdapter, HostVoucherVerifier, Quote, Receipt, SettlementAdapter,
-    ValidityWindow, VerificationBundle, verify_receipt_offline,
+    CreditWindowParams, FreeRailAdapter, Quote, Receipt, SettlementAdapter, ValidityWindow,
+    VerificationBundle, verify_receipt_offline,
 };
 use verq_node::{
     BASE_MAINNET_RAIL, BASE_SEPOLIA_RAIL, BaoBlob, FaultMode, FetchToFileRequest, HostConfig,
@@ -284,7 +285,7 @@ async fn cmd_host(
         facilitator_url_arg.or_else(|| non_empty_env("VERQ_X402_FACILITATOR_URL"));
     let bearer_token = facilitator_auth_arg.or_else(|| non_empty_env("VERQ_X402_AUTH_TOKEN"));
 
-    let verifier: Option<Box<dyn HostVoucherVerifier>> = if let Some(ref url) = facilitator_url {
+    let x402_verifier: Option<Arc<X402HostVerifier>> = if let Some(ref url) = facilitator_url {
         let pay_to_20: [u8; 20] = pay_to_bytes
             .as_slice()
             .try_into()
@@ -293,7 +294,7 @@ async fn cmd_host(
         cfg.bearer_token = bearer_token;
         cfg.verify_on_first_voucher = verify_first_voucher;
         cfg.verify_before_settle = !skip_verify;
-        Some(Box::new(X402HostVerifier::new(cfg)?))
+        Some(Arc::new(X402HostVerifier::new(cfg)?))
     } else {
         None
     };
@@ -329,7 +330,8 @@ async fn cmd_host(
         bind_addr: Some(bind),
         use_relays: relay,
         fault: FaultMode::None,
-        verifier,
+        verifier: None,
+        x402_verifier,
     })
     .await?;
 
@@ -571,6 +573,9 @@ async fn cmd_fetch(
 fn cmd_verify(bundle_path: &Path, file_path: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let raw = fs::read(bundle_path)?;
     let bundle = VerificationBundle::decode_canonical(&raw)?;
+    if bundle.encode_canonical()? != raw {
+        return Err("VerificationBundle canonical CBOR roundtrip mismatch".into());
+    }
 
     let quote = Quote::decode_canonical(&bundle.quote_cbor)?;
     let receipt = Receipt::decode_canonical(&bundle.receipt_cbor)?;

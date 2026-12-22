@@ -268,6 +268,7 @@ async fn disk_resume_preserves_v02_scaled_subcent_pricing_with_zero_drift() {
         use_relays: false,
         fault: FaultMode::None,
         verifier: None,
+        x402_verifier: None,
     })
     .await
     .expect("spawn v0.2 scaled host");

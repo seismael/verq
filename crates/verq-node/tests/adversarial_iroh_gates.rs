@@ -330,6 +330,160 @@ async fn live_adversarial_blind_countersign_voucher_identity_and_nonce_attacks()
     host.shutdown().await;
 }
 
+/// Finding 1 & Counter Ceiling: Valid MAC + voucher claiming more slices than sent OR
+/// exceeding signed `total_slices` / `total_bytes` MUST be rejected at `SliceAck` time.
+#[tokio::test]
+async fn live_adversarial_slice_ack_inflation_and_ceiling_rejected() {
+    let raw = make_blob(8 * SLICE_QUANTUM_BYTES);
+    let bao_blob = BaoBlob::from_mem_store(raw)
+        .await
+        .expect("ingest into MemStore");
+    let host_id = Ed25519Identity::from_seed([0xC1; 32]);
+    let buyer_id = Ed25519Identity::from_seed([0xC2; 32]);
+    let pay_to = vec![0x09, 0x09, 0x09, 0x09];
+
+    let host = IrohHost::spawn(
+        host_id,
+        bao_blob,
+        BASE_SEPOLIA_RAIL,
+        10,
+        pay_to.clone(),
+        CreditWindowParams {
+            initial_bytes: 262_144,
+            max_bytes: 262_144,
+        },
+        FaultMode::None,
+    )
+    .await
+    .expect("spawn host");
+    let buyer = IrohBuyer::bind(buyer_id.clone()).await.expect("bind buyer");
+    let quote = host.quote().clone();
+    let session_id = [0xE1; 16];
+    let buyer_nonce = [0xE2; 16];
+
+    let (conn, mut send, mut recv, exporter) =
+        buyer.connect_raw(host.addr()).await.expect("connect");
+
+    // Request only 2 slices (32,768 bytes) out of 8 total.
+    let req = RangeRequest {
+        session_id,
+        quote_id: quote.body.quote_id,
+        content_id: quote.body.content_id,
+        start_slice: 0,
+        slice_count: 2,
+        buyer_nonce,
+        selected_rail: BASE_SEPOLIA_RAIL.to_owned(),
+        buyer_key_id: buyer_id.key_id(),
+    };
+    write_control_msg(&mut send, &ControlMessage::RangeRequest(req))
+        .await
+        .expect("send req");
+    assert!(matches!(
+        read_control_msg(&mut recv).await.expect("accept"),
+        Some(ControlMessage::RangeAccepted { .. })
+    ));
+    let (_ds, mut dr) = conn.accept_bi().await.expect("data stream");
+    let _ = read_data_stream_payload(&mut dr).await.expect("read data");
+
+    let mut adapter = TestnetSettlementHook::new(BASE_SEPOLIA_RAIL, pay_to, 10_000, [0xC3; 32]);
+
+    for (inflated_slices, inflated_bytes, inflated_units) in [
+        (3u64, 3 * SLICE_QUANTUM_BYTES as u64, 30u128), // > highest_sent_slice (2)
+        (16u64, 16 * SLICE_QUANTUM_BYTES as u64, 160u128), // > signed total_slices (8)
+    ] {
+        let voucher = adapter
+            .authorize_voucher(session_id, inflated_units)
+            .expect("voucher");
+        let mac = compute_slice_ack_mac(
+            &exporter,
+            &session_id,
+            &quote.body.content_id,
+            &buyer_nonce,
+            inflated_slices,
+            inflated_bytes,
+            inflated_units,
+        );
+        let ack = SliceAck {
+            session_id,
+            content_id: quote.body.content_id,
+            cumulative_verified_slices: inflated_slices,
+            cumulative_verified_bytes: inflated_bytes,
+            cumulative_billable_units: inflated_units,
+            session_binding_mac: mac,
+            payment_voucher: voucher,
+        };
+        write_control_msg(&mut send, &ControlMessage::SliceAck(ack))
+            .await
+            .expect("send inflated ack");
+        assert!(matches!(
+            read_control_msg(&mut recv).await.expect("recv refusal"),
+            Some(ControlMessage::Error { ref code, .. }) if code == "invalid_ack"
+        ));
+    }
+
+    let snap = host.session_snapshot(&session_id).expect("snapshot");
+    assert_eq!((snap.0, snap.1), (0, 0));
+
+    conn.close(0u8.into(), b"done");
+    buyer.shutdown().await;
+    host.shutdown().await;
+}
+
+/// Finding 2: A fresh host instance MUST reject a non-zero `start_slice` on a vacant session_id.
+#[tokio::test]
+async fn live_adversarial_host_restart_rejects_nonzero_start_slice() {
+    let raw = make_blob(8 * SLICE_QUANTUM_BYTES);
+    let bao_blob = BaoBlob::from_mem_store(raw)
+        .await
+        .expect("ingest into MemStore");
+    let host_id = Ed25519Identity::from_seed([0xD1; 32]);
+    let buyer_id = Ed25519Identity::from_seed([0xD2; 32]);
+
+    let restarted_host = IrohHost::spawn(
+        host_id,
+        bao_blob,
+        BASE_SEPOLIA_RAIL,
+        10,
+        vec![0x09, 0x09],
+        CreditWindowParams {
+            initial_bytes: 262_144,
+            max_bytes: 262_144,
+        },
+        FaultMode::None,
+    )
+    .await
+    .expect("spawn restarted host");
+
+    let buyer = IrohBuyer::bind(buyer_id.clone()).await.expect("bind buyer");
+    let quote = restarted_host.quote().clone();
+    let (conn, mut send, mut recv, _) = buyer
+        .connect_raw(restarted_host.addr())
+        .await
+        .expect("connect");
+
+    let resume_req = RangeRequest {
+        session_id: [0xF5; 16],
+        quote_id: quote.body.quote_id,
+        content_id: quote.body.content_id,
+        start_slice: 4, // non-zero on vacant session
+        slice_count: 4,
+        buyer_nonce: [0xF6; 16],
+        selected_rail: BASE_SEPOLIA_RAIL.to_owned(),
+        buyer_key_id: buyer_id.key_id(),
+    };
+    write_control_msg(&mut send, &ControlMessage::RangeRequest(resume_req))
+        .await
+        .expect("send non-zero resume req");
+    assert!(matches!(
+        read_control_msg(&mut recv).await.expect("recv refusal"),
+        Some(ControlMessage::Error { ref code, .. }) if code == "invalid_range"
+    ));
+
+    conn.close(0u8.into(), b"done");
+    buyer.shutdown().await;
+    restarted_host.shutdown().await;
+}
+
 /// Live Adversarial Gate 6B:
 /// An expired `Quote` MUST be rejected both by `IrohBuyer` (`verify_quote_live`) and directly
 /// by `IrohHost` (`quote_expired`) if a raw peer bypasses client-side quote checks.
@@ -362,6 +516,7 @@ async fn live_adversarial_expired_quote_rejected_by_both_buyer_and_host() {
         use_relays: false,
         fault: FaultMode::None,
         verifier: None,
+        x402_verifier: None,
     })
     .await
     .expect("spawn expired-quote host");

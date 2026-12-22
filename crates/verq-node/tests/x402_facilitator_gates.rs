@@ -8,16 +8,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use verq_core::SLICE_QUANTUM_BYTES;
-use verq_market::{CreditWindowParams, Ed25519Identity, ValidityWindow, verify_receipt_offline};
+use tokio::sync::Notify;
+use verq_core::{SLICE_QUANTUM_BYTES, SessionId};
+use verq_market::{
+    CreditWindowParams, Ed25519Identity, HostVoucherVerifier, MarketError, RangeRequest,
+    SettlementRef, SliceAck, ValidityWindow, compute_slice_ack_mac, verify_receipt_offline,
+};
+use verq_node::wire::{
+    ControlMessage, read_control_msg, read_data_stream_payload, write_control_msg,
+};
 use verq_node::{
     BASE_SEPOLIA_CHAIN_ID, BASE_SEPOLIA_RAIL, BASE_SEPOLIA_USDC_ASSET, BASE_SEPOLIA_USDC_NAME,
     BaoBlob, FaultMode, FetchToFileRequest, HostConfig, IrohBuyer, IrohHost, NodeError,
@@ -304,10 +312,12 @@ async fn live_iroh_transfer_settles_on_host_via_x402_v2_facilitator_and_emits_py
     let host_id = Ed25519Identity::from_seed([0x81; 32]);
     let buyer_id = Ed25519Identity::from_seed([0x82; 32]);
 
-    let host_verifier = X402HostVerifier::new(
-        X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host x402 cfg"),
-    )
-    .expect("host verifier");
+    let host_verifier = Arc::new(
+        X402HostVerifier::new(
+            X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host x402 cfg"),
+        )
+        .expect("host verifier"),
+    );
 
     let host = IrohHost::spawn_with_config(HostConfig {
         identity: host_id,
@@ -325,7 +335,8 @@ async fn live_iroh_transfer_settles_on_host_via_x402_v2_facilitator_and_emits_py
         bind_addr: Some(([127, 0, 0, 1], 0).into()),
         use_relays: false,
         fault: FaultMode::None,
-        verifier: Some(Box::new(host_verifier)),
+        verifier: None,
+        x402_verifier: Some(host_verifier),
     })
     .await
     .expect("spawn host");
@@ -422,9 +433,10 @@ async fn x402_facilitator_rejection_fails_closed_with_zero_settlement() {
     let host_id = Ed25519Identity::from_seed([0x83; 32]);
     let buyer_id = Ed25519Identity::from_seed([0x84; 32]);
 
-    let host_verifier =
+    let host_verifier = Arc::new(
         X402HostVerifier::new(X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host cfg"))
-            .expect("host verifier");
+            .expect("host verifier"),
+    );
 
     let host = IrohHost::spawn_with_config(HostConfig {
         identity: host_id,
@@ -442,7 +454,8 @@ async fn x402_facilitator_rejection_fails_closed_with_zero_settlement() {
         bind_addr: Some(([127, 0, 0, 1], 0).into()),
         use_relays: false,
         fault: FaultMode::None,
-        verifier: Some(Box::new(host_verifier)),
+        verifier: None,
+        x402_verifier: Some(host_verifier),
     })
     .await
     .expect("host");
@@ -511,9 +524,10 @@ async fn x402_host_unilaterally_settles_verified_voucher_when_buyer_ghosts_at_50
     let blob = BaoBlob::from_file(&src_path).expect("index blob");
     let host_id = Ed25519Identity::from_seed([0x85; 32]);
     let buyer_id = Ed25519Identity::from_seed([0x86; 32]);
-    let host_verifier =
+    let host_verifier = Arc::new(
         X402HostVerifier::new(X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host cfg"))
-            .expect("host verifier");
+            .expect("host verifier"),
+    );
 
     let host = IrohHost::spawn_with_config(HostConfig {
         identity: host_id,
@@ -531,7 +545,8 @@ async fn x402_host_unilaterally_settles_verified_voucher_when_buyer_ghosts_at_50
         bind_addr: Some(([127, 0, 0, 1], 0).into()),
         use_relays: false,
         fault: FaultMode::None,
-        verifier: Some(Box::new(host_verifier)),
+        verifier: None,
+        x402_verifier: Some(host_verifier),
     })
     .await
     .expect("spawn host");
@@ -565,6 +580,7 @@ async fn x402_host_unilaterally_settles_verified_voucher_when_buyer_ghosts_at_50
     // Host unilaterally settles the stored EIP-3009 voucher for the 16 delivered slices (1,600 units).
     let settled = host
         .settle_session_unilaterally(&session_id)
+        .await
         .expect("host must unilaterally recover 50% payment after buyer ghosts");
     assert_eq!(settled.rail, BASE_SEPOLIA_RAIL);
     assert_eq!(settled.amount, 16 * RATE_PER_SLICE);
@@ -580,6 +596,7 @@ async fn x402_host_unilaterally_settles_verified_voucher_when_buyer_ghosts_at_50
     // Second unilateral settle call is idempotent and does not submit a duplicate /settle tx.
     let settled_again = host
         .settle_session_unilaterally(&session_id)
+        .await
         .expect("idempotent cached settlement");
     assert_eq!(settled_again, settled);
     assert_eq!(fac_state.settle_calls.load(Ordering::SeqCst), 1);
@@ -587,4 +604,210 @@ async fn x402_host_unilaterally_settles_verified_voucher_when_buyer_ghosts_at_50
     host.shutdown().await;
     fac_task.abort();
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[derive(Debug)]
+struct BlockingSessionVerifier {
+    blocked_session: SessionId,
+    entered_block: Arc<Notify>,
+    release_block: Arc<Notify>,
+    verified: Mutex<HashMap<SessionId, u128>>,
+}
+
+impl HostVoucherVerifier for BlockingSessionVerifier {
+    fn verify_voucher(
+        &mut self,
+        session_id: SessionId,
+        _rail: &str,
+        _pay_to: &[u8],
+        required_units: u128,
+        voucher: Option<&[u8]>,
+    ) -> Result<(), MarketError> {
+        if required_units > 0 && voucher.is_none() {
+            return Err(MarketError::PaymentVoucherInvalid(
+                "missing voucher".to_owned(),
+            ));
+        }
+
+        if session_id == self.blocked_session {
+            self.entered_block.notify_one();
+            let rt = tokio::runtime::Handle::current();
+            let release = Arc::clone(&self.release_block);
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), release.notified()).await;
+            });
+        }
+
+        self.verified
+            .lock()
+            .expect("verified lock")
+            .insert(session_id, required_units);
+        Ok(())
+    }
+
+    fn verified_units(&self, session_id: &SessionId) -> u128 {
+        self.verified
+            .lock()
+            .expect("verified lock")
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn settle_session(
+        &mut self,
+        session_id: SessionId,
+        rail: &str,
+        _pay_to: &[u8],
+    ) -> Result<SettlementRef, MarketError> {
+        let amount = self.verified_units(&session_id);
+        Ok(SettlementRef {
+            rail: rail.to_owned(),
+            reference: session_id.to_vec(),
+            amount,
+        })
+    }
+
+    fn settlement_tx_count(&self) -> u64 {
+        0
+    }
+}
+
+/// Finding 3: When Session A's voucher verification blocks on a slow/unreachable facilitator,
+/// `shared.sessions` is not held across the call, so Session B's `RangeRequest` and control
+/// path proceed without blocking on Session A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x402_stalled_session_a_voucher_does_not_block_session_b_range_request() {
+    let raw = vec![0x5A; 4 * SLICE_QUANTUM_BYTES];
+    let bao_blob = BaoBlob::from_mem_store(raw).await.expect("blob");
+    let host_id = Ed25519Identity::from_seed([0x91; 32]);
+    let buyer_a_id = Ed25519Identity::from_seed([0x92; 32]);
+    let buyer_b_id = Ed25519Identity::from_seed([0x93; 32]);
+    let pay_to = parse_evm_address("0x209693Bc6afc0C5328bA36FaF03C514EF312287C").expect("pay_to");
+
+    let session_a = [0xA1; 16];
+    let session_b = [0xB1; 16];
+    let entered_block = Arc::new(Notify::new());
+    let release_block = Arc::new(Notify::new());
+
+    let verifier = BlockingSessionVerifier {
+        blocked_session: session_a,
+        entered_block: Arc::clone(&entered_block),
+        release_block: Arc::clone(&release_block),
+        verified: Mutex::new(HashMap::new()),
+    };
+
+    let host = IrohHost::spawn_with_config(HostConfig {
+        identity: host_id,
+        quote_id: [0xAC; 16],
+        blob: bao_blob,
+        rail: BASE_SEPOLIA_RAIL.to_owned(),
+        ask_rate_per_slice: 100,
+        rate_unit_slices: 1,
+        pay_to: pay_to.to_vec(),
+        credit_window: CreditWindowParams {
+            initial_bytes: 262_144,
+            max_bytes: 4_194_304,
+        },
+        validity: live_validity(),
+        bind_addr: Some(([127, 0, 0, 1], 0).into()),
+        use_relays: false,
+        fault: FaultMode::None,
+        verifier: Some(Box::new(verifier)),
+        x402_verifier: None,
+    })
+    .await
+    .expect("spawn host");
+
+    let quote = host.quote().clone();
+    let buyer_a = IrohBuyer::bind(buyer_a_id.clone()).await.expect("buyer A");
+    let buyer_b = IrohBuyer::bind(buyer_b_id.clone()).await.expect("buyer B");
+
+    let (conn_a, mut send_a, mut recv_a, exp_a) =
+        buyer_a.connect_raw(host.addr()).await.expect("connect A");
+    let (conn_b, mut send_b, mut recv_b, _exp_b) =
+        buyer_b.connect_raw(host.addr()).await.expect("connect B");
+
+    // Fetch 1 slice on Session A and start its blocking SliceAck.
+    let req_a = RangeRequest {
+        session_id: session_a,
+        quote_id: quote.body.quote_id,
+        content_id: quote.body.content_id,
+        start_slice: 0,
+        slice_count: 1,
+        buyer_nonce: [0xA2; 16],
+        selected_rail: BASE_SEPOLIA_RAIL.to_owned(),
+        buyer_key_id: buyer_a_id.key_id(),
+    };
+    write_control_msg(&mut send_a, &ControlMessage::RangeRequest(req_a))
+        .await
+        .expect("send req A");
+    assert!(matches!(
+        read_control_msg(&mut recv_a).await.expect("accept A"),
+        Some(ControlMessage::RangeAccepted { .. })
+    ));
+    let (_ds, mut dr) = conn_a.accept_bi().await.expect("data stream A");
+    let _ = read_data_stream_payload(&mut dr)
+        .await
+        .expect("read data A");
+
+    let ack_a = SliceAck {
+        session_id: session_a,
+        content_id: quote.body.content_id,
+        cumulative_verified_slices: 1,
+        cumulative_verified_bytes: SLICE_QUANTUM_BYTES as u64,
+        cumulative_billable_units: 100,
+        session_binding_mac: compute_slice_ack_mac(
+            &exp_a,
+            &session_a,
+            &quote.body.content_id,
+            &[0xA2; 16],
+            1,
+            SLICE_QUANTUM_BYTES as u64,
+            100,
+        ),
+        payment_voucher: Some(b"voucher-a".to_vec()),
+    };
+    let task_a = tokio::spawn(async move {
+        write_control_msg(&mut send_a, &ControlMessage::SliceAck(ack_a))
+            .await
+            .expect("send ack A");
+        read_control_msg(&mut recv_a).await.expect("recv A")
+    });
+
+    entered_block.notified().await;
+
+    // While Session A is blocked inside `verify_voucher`, Session B acquires `shared.sessions`
+    // immediately for its own `RangeRequest` and receives data without stalling.
+    let req_b = RangeRequest {
+        session_id: session_b,
+        quote_id: quote.body.quote_id,
+        content_id: quote.body.content_id,
+        start_slice: 0,
+        slice_count: 1,
+        buyer_nonce: [0xB2; 16],
+        selected_rail: BASE_SEPOLIA_RAIL.to_owned(),
+        buyer_key_id: buyer_b_id.key_id(),
+    };
+    write_control_msg(&mut send_b, &ControlMessage::RangeRequest(req_b))
+        .await
+        .expect("send req B");
+    let resp_b = tokio::time::timeout(Duration::from_millis(500), read_control_msg(&mut recv_b))
+        .await
+        .expect("Session B RangeRequest timed out waiting on stalled Session A");
+    assert!(matches!(
+        resp_b.expect("read B"),
+        Some(ControlMessage::RangeAccepted { .. })
+    ));
+
+    // Unblock Session A and confirm it also finishes cleanly.
+    release_block.notify_one();
+    let resp_a = task_a.await.expect("join A");
+    assert!(matches!(resp_a, Some(ControlMessage::AckAccepted { .. })));
+
+    conn_a.close(0u8.into(), b"done");
+    conn_b.close(0u8.into(), b"done");
+    buyer_a.shutdown().await;
+    buyer_b.shutdown().await;
+    host.shutdown().await;
 }

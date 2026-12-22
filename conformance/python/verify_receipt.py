@@ -18,6 +18,7 @@ Usage:        python conformance/python/verify_receipt.py vectors/gate5_v02_subc
 
 from __future__ import annotations
 
+import io
 import sys
 from pathlib import Path
 
@@ -55,16 +56,28 @@ def compute_scaled_cumulative_units(
     return (verified_slices * ask_rate + rate_unit_slices - 1) // rate_unit_slices
 
 
+def decode_strict(data: bytes, label: str) -> object:
+    buf = io.BytesIO(data)
+    val = cbor2.CBORDecoder(buf).decode()
+    assert buf.tell() == len(data), f"{label} has {len(data) - buf.tell()} trailing CBOR bytes"
+    return val
+
+
 def verify_bundle_bytes(raw_bundle: bytes) -> str:
-    bundle = cbor2.loads(raw_bundle)
+    bundle = decode_strict(raw_bundle, "VerificationBundle")
+    assert isinstance(bundle, dict), "VerificationBundle must be a CBOR map"
+    assert (
+        cbor2.dumps(bundle, canonical=True) == raw_bundle
+    ), "VerificationBundle canonical CBOR mismatch"
+
     quote_cbor: bytes = bundle[1]
     receipt_cbor: bytes = bundle[2]
     expected_receipt_body_cbor: bytes = bundle[3]
     host_pubkey_bytes: bytes = bundle[4]
     buyer_pubkey_bytes: bytes = bundle[5]
 
-    quote = cbor2.loads(quote_cbor)
-    receipt = cbor2.loads(receipt_cbor)
+    quote = decode_strict(quote_cbor, "Quote")
+    receipt = decode_strict(receipt_cbor, "Receipt")
 
     # 1. Verify exact byte-for-byte canonical CBOR parity across Rust and Python.
     assert cbor2.dumps(quote, canonical=True) == quote_cbor, "Quote canonical CBOR mismatch"

@@ -31,6 +31,7 @@ use crate::wire::{
     ControlMessage, derive_connection_exporter_secret, read_control_msg, write_control_msg,
     write_data_stream_payload,
 };
+use crate::x402::X402HostVerifier;
 use crate::{MAX_UNACKED_RETRIES_PER_WINDOW, NodeError, VERQ_MARKET_ALPN};
 
 /// Deterministic fault injection hooks for automated live QUIC Gate testing.
@@ -64,9 +65,13 @@ pub struct HostConfig {
     pub bind_addr: Option<SocketAddr>,
     pub use_relays: bool,
     pub fault: FaultMode,
-    /// Optional custom host-side payment voucher verifier & settler (e.g. `X402HostVerifier`).
-    /// When `None`: uses `FreeHostVerifier` if `ask_rate == 0`, else `TestnetHostVerifier`.
+    /// Optional custom synchronous host-side payment voucher verifier & settler (e.g. tests).
+    /// When both `x402_verifier` and `verifier` are `None`: uses `FreeHostVerifier` if
+    /// `ask_rate == 0`, else `TestnetHostVerifier`.
     pub verifier: Option<Box<dyn HostVoucherVerifier>>,
+    /// Optional async 64-shard `X402HostVerifier` fast path (no global verifier lock or
+    /// `spawn_blocking` thread per HTTP call).
+    pub x402_verifier: Option<Arc<X402HostVerifier>>,
 }
 
 /// Persistent session state surviving across QUIC reconnects.
@@ -85,6 +90,42 @@ struct PersistentHostSession {
     last_credit_release_bytes: u64,
     last_ack_mac: Option<Digest32>,
     settled_ref: Option<SettlementRef>,
+    ack_in_flight: bool,
+    settlement_in_flight: bool,
+}
+
+struct AckInFlightGuard {
+    shared: Arc<HostShared>,
+    session_id: SessionId,
+    armed: bool,
+}
+
+impl Drop for AckInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut sessions) = self.shared.sessions.lock()
+            && let Some(state) = sessions.get_mut(&self.session_id)
+        {
+            state.ack_in_flight = false;
+        }
+    }
+}
+
+struct SettleInFlightGuard {
+    shared: Arc<HostShared>,
+    session_id: SessionId,
+    armed: bool,
+}
+
+impl Drop for SettleInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut sessions) = self.shared.sessions.lock()
+            && let Some(state) = sessions.get_mut(&self.session_id)
+        {
+            state.settlement_in_flight = false;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +137,7 @@ struct HostShared {
     fault_fired: AtomicBool,
     sessions: Mutex<HashMap<SessionId, PersistentHostSession>>,
     verifier: Mutex<Box<dyn HostVoucherVerifier>>,
+    x402_verifier: Option<Arc<X402HostVerifier>>,
     last_exporter_secret: Mutex<Option<[u8; 32]>>,
 }
 
@@ -136,6 +178,7 @@ impl IrohHost {
             use_relays: false,
             fault,
             verifier: None,
+            x402_verifier: None,
         })
         .await
     }
@@ -214,6 +257,7 @@ impl IrohHost {
             fault_fired: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             verifier: Mutex::new(verifier),
+            x402_verifier: config.x402_verifier,
             last_exporter_secret: Mutex::new(None),
         });
 
@@ -262,28 +306,32 @@ impl IrohHost {
             .expect("exporter lock")
     }
 
-    /// Returns total net settlement transactions executed by the host's `HostVoucherVerifier`.
+    /// Returns total net settlement transactions executed by the host's verifier.
     #[must_use]
     pub fn verifier_settlement_tx_count(&self) -> u64 {
-        self.shared
-            .verifier
-            .lock()
-            .expect("verifier lock")
-            .settlement_tx_count()
+        if let Some(ref x402) = self.shared.x402_verifier {
+            x402.settlement_tx_count()
+        } else {
+            self.shared
+                .verifier
+                .lock()
+                .expect("verifier lock")
+                .settlement_tx_count()
+        }
     }
 
     /// Unilaterally settles the highest verified payment voucher recorded for `session_id`
     /// (enabling full host payment recovery even if a buyer disconnects/ghosts mid-transfer).
-    pub fn settle_session_unilaterally(
+    pub async fn settle_session_unilaterally(
         &self,
         session_id: &SessionId,
     ) -> Result<SettlementRef, NodeError> {
-        settle_session_inner(&self.shared, *session_id, None).map_err(|(code, message)| {
-            NodeError::RemoteError {
+        settle_session_inner(&self.shared, *session_id, None)
+            .await
+            .map_err(|(code, message)| NodeError::RemoteError {
                 code: code.to_owned(),
                 message,
-            }
-        })
+            })
     }
 
     /// Returns `(verified_slices, verified_bytes, last_credit_release_bytes, unpaid_in_flight)`
@@ -401,7 +449,7 @@ async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<
                 }
             },
             ControlMessage::SliceAck(ack) => {
-                match apply_slice_ack(&shared, &peer_pubkey, &exporter_secret, &ack) {
+                match apply_slice_ack(&shared, &peer_pubkey, &exporter_secret, &ack).await {
                     Ok((credit_release_bytes, active_window_bytes)) => {
                         write_control_msg(
                             &mut ctrl_send,
@@ -425,7 +473,7 @@ async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<
                 }
             }
             ControlMessage::SettleSession { session_id } => {
-                match settle_session_inner(&shared, session_id, Some(&peer_pubkey)) {
+                match settle_session_inner(&shared, session_id, Some(&peer_pubkey)).await {
                     Ok(settled) => {
                         write_control_msg(&mut ctrl_send, &ControlMessage::SessionSettled(settled))
                             .await?;
@@ -516,6 +564,13 @@ fn authorize_range(
     let state = match sessions.entry(req.session_id) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
+            if req.start_slice != 0 {
+                return Err((
+                    "invalid_range",
+                    "new session must start at slice 0; cross-restart resume is unsupported in v0.2"
+                        .to_owned(),
+                ));
+            }
             let now_ms = unix_now_ms().map_err(|e| ("clock_error", e.to_string()))?;
             if now_ms < shared.quote.body.validity.not_before_ms
                 || now_ms > shared.quote.body.validity.not_after_ms
@@ -551,6 +606,8 @@ fn authorize_range(
                 last_credit_release_bytes: 0,
                 last_ack_mac: None,
                 settled_ref: None,
+                ack_in_flight: false,
+                settlement_in_flight: false,
             })
         }
     };
@@ -617,8 +674,8 @@ fn authorize_range(
     Ok(())
 }
 
-fn apply_slice_ack(
-    shared: &HostShared,
+async fn apply_slice_ack(
+    shared: &Arc<HostShared>,
     peer_pubkey: &[u8; 32],
     exporter_secret: &[u8; 32],
     ack: &SliceAck,
@@ -628,117 +685,301 @@ fn apply_slice_ack(
         return Err(("invalid_ack", "ContentId mismatch".to_owned()));
     }
 
-    let mut sessions = shared.sessions.lock().expect("sessions lock");
-    let Some(state) = sessions.get_mut(&ack.session_id) else {
-        return Err(("unknown_session", "session not initialized".to_owned()));
-    };
-    if state.buyer_pubkey != *peer_pubkey {
-        return Err((
-            "buyer_identity_mismatch",
-            "SliceAck sender does not match session buyer identity".to_owned(),
-        ));
-    }
+    let signed_total_slices = shared.quote.body.total_slices();
+    let signed_total_bytes = shared.quote.body.total_bytes;
 
-    let expected_mac = compute_slice_ack_mac(
-        exporter_secret,
-        &ack.session_id,
-        &ack.content_id,
-        &state.buyer_nonce,
-        ack.cumulative_verified_slices,
-        ack.cumulative_verified_bytes,
-        ack.cumulative_billable_units,
-    );
-    if !ct_eq_32(&expected_mac, &ack.session_binding_mac) {
-        return Err((
-            "invalid_mac",
-            "SliceAck session_binding_mac mismatch".to_owned(),
-        ));
-    }
+    // Phase 1: Validate peer, MAC, sent bounds, and signed quote ceilings under lock;
+    // reserve per-session `ack_in_flight` so concurrent acks cannot race or double-release.
+    let (selected_rail, pay_to, staged_accounting, delta) = {
+        let mut sessions = shared.sessions.lock().expect("sessions lock");
+        let Some(state) = sessions.get_mut(&ack.session_id) else {
+            return Err(("unknown_session", "session not initialized".to_owned()));
+        };
+        if state.buyer_pubkey != *peer_pubkey {
+            return Err((
+                "buyer_identity_mismatch",
+                "SliceAck sender does not match session buyer identity".to_owned(),
+            ));
+        }
+        if state.ack_in_flight {
+            return Err((
+                "ack_in_flight",
+                "concurrent SliceAck already in flight for session".to_owned(),
+            ));
+        }
 
-    // Stage accounting update first so invalid/missing vouchers never mutate host state or release credit.
-    let mut staged_accounting = state.accounting.clone();
-    let delta = staged_accounting
-        .apply_ack(
+        let expected_mac = compute_slice_ack_mac(
+            exporter_secret,
+            &ack.session_id,
+            &ack.content_id,
+            &state.buyer_nonce,
             ack.cumulative_verified_slices,
             ack.cumulative_verified_bytes,
             ack.cumulative_billable_units,
-        )
-        .map_err(|e| ("protocol_violation", format!("{e:?}")))?;
+        );
+        if !ct_eq_32(&expected_mac, &ack.session_binding_mac) {
+            return Err((
+                "invalid_mac",
+                "SliceAck session_binding_mac mismatch".to_owned(),
+            ));
+        }
 
-    {
-        let mut verifier = shared.verifier.lock().expect("verifier lock");
-        verifier
-            .verify_voucher(
-                ack.session_id,
-                &state.selected_rail,
-                &state.pay_to,
+        // Bound acknowledged counters against sent totals and signed Quote ceilings.
+        if ack.cumulative_verified_slices > state.highest_sent_slice {
+            return Err((
+                "invalid_ack",
+                "acknowledged slices exceed slices sent".to_owned(),
+            ));
+        }
+        if ack.cumulative_verified_bytes > state.total_bytes_sent {
+            return Err((
+                "invalid_ack",
+                "acknowledged bytes exceed bytes sent".to_owned(),
+            ));
+        }
+        if ack.cumulative_verified_slices > signed_total_slices {
+            return Err((
+                "invalid_ack",
+                "acknowledged slices exceed signed total_slices".to_owned(),
+            ));
+        }
+        if ack.cumulative_verified_bytes > signed_total_bytes {
+            return Err((
+                "invalid_ack",
+                "acknowledged bytes exceed signed total_bytes".to_owned(),
+            ));
+        }
+
+        let mut staged = state.accounting.clone();
+        let delta = staged
+            .apply_ack(
+                ack.cumulative_verified_slices,
+                ack.cumulative_verified_bytes,
                 ack.cumulative_billable_units,
-                ack.payment_voucher.as_deref(),
             )
-            .map_err(|e| ("payment_voucher_invalid", e.to_string()))?;
+            .map_err(|e| ("protocol_violation", format!("{e:?}")))?;
+
+        state.ack_in_flight = true;
+        (
+            state.selected_rail.clone(),
+            state.pay_to.clone(),
+            staged,
+            delta,
+        )
+    };
+
+    let mut guard = AckInFlightGuard {
+        shared: Arc::clone(shared),
+        session_id: ack.session_id,
+        armed: true,
+    };
+
+    // Phase 2: Verify voucher outside `shared.sessions` lock so slow/blocking facilitator
+    // calls on one session cannot stall other sessions' control loops.
+    let verify_res = if let Some(ref x402) = shared.x402_verifier {
+        x402.verify_voucher_async(
+            ack.session_id,
+            &selected_rail,
+            &pay_to,
+            ack.cumulative_billable_units,
+            ack.payment_voucher.as_deref(),
+        )
+        .await
+    } else {
+        let voucher_bytes = ack.payment_voucher.clone();
+        let rail_for_verify = selected_rail.clone();
+        let pay_to_for_verify = pay_to.clone();
+        let session_id = ack.session_id;
+        let required_units = ack.cumulative_billable_units;
+        let shared_for_verify = Arc::clone(shared);
+
+        tokio::task::spawn_blocking(move || {
+            let mut verifier = shared_for_verify.verifier.lock().expect("verifier lock");
+            verifier.verify_voucher(
+                session_id,
+                &rail_for_verify,
+                &pay_to_for_verify,
+                required_units,
+                voucher_bytes.as_deref(),
+            )
+        })
+        .await
+        .map_err(|join_err| {
+            (
+                "payment_voucher_invalid",
+                format!("voucher verifier task failed: {join_err}"),
+            )
+        })?
+    };
+
+    if let Err(e) = verify_res {
+        return Err(("payment_voucher_invalid", e.to_string()));
     }
 
-    state.accounting = staged_accounting;
-    if delta.delta_slices > 0 {
-        state.unacked_retry_count = 0;
-    }
-    state.credit_window.on_flow_ack(delta.credit_release_bytes);
-    state.last_credit_release_bytes = delta.credit_release_bytes;
-    state.last_ack_mac = Some(ack.session_binding_mac);
+    // Phase 3: Re-acquire `shared.sessions`, re-check monotonic & sent invariants, then commit.
+    let result = {
+        let mut sessions = shared.sessions.lock().expect("sessions lock");
+        let Some(state) = sessions.get_mut(&ack.session_id) else {
+            return Err((
+                "unknown_session",
+                "session disappeared during verification".to_owned(),
+            ));
+        };
+        if state.buyer_pubkey != *peer_pubkey {
+            return Err((
+                "buyer_identity_mismatch",
+                "buyer identity changed during verification".to_owned(),
+            ));
+        }
+        if ack.cumulative_verified_slices > state.highest_sent_slice
+            || ack.cumulative_verified_bytes > state.total_bytes_sent
+            || ack.cumulative_verified_slices > signed_total_slices
+            || ack.cumulative_verified_bytes > signed_total_bytes
+        {
+            return Err((
+                "invalid_ack",
+                "acknowledged counters no longer bounded by sent or signed totals".to_owned(),
+            ));
+        }
+        if ack.cumulative_verified_slices < state.accounting.cumulative_verified_slices()
+            || ack.cumulative_verified_bytes < state.accounting.cumulative_verified_bytes()
+            || ack.cumulative_billable_units < state.accounting.cumulative_units()
+        {
+            return Err((
+                "protocol_violation",
+                "acknowledged counters regressed during verification".to_owned(),
+            ));
+        }
 
-    Ok((
-        delta.credit_release_bytes,
-        state.credit_window.active_window_bytes(),
-    ))
+        state.accounting = staged_accounting;
+        if delta.delta_slices > 0 {
+            state.unacked_retry_count = 0;
+        }
+        state.credit_window.on_flow_ack(delta.credit_release_bytes);
+        state.last_credit_release_bytes = delta.credit_release_bytes;
+        state.last_ack_mac = Some(ack.session_binding_mac);
+        state.ack_in_flight = false;
+
+        Ok((
+            delta.credit_release_bytes,
+            state.credit_window.active_window_bytes(),
+        ))
+    };
+
+    guard.armed = false;
+    result
 }
 
-fn settle_session_inner(
-    shared: &HostShared,
+async fn settle_session_inner(
+    shared: &Arc<HostShared>,
     session_id: SessionId,
     peer_pubkey: Option<&[u8; 32]>,
 ) -> Result<SettlementRef, (&'static str, String)> {
-    let mut sessions = shared.sessions.lock().expect("sessions lock");
-    let Some(state) = sessions.get_mut(&session_id) else {
-        return Err((
-            "unknown_session",
-            "cannot settle unknown session".to_owned(),
-        ));
+    // Phase 1: Snapshot session settlement inputs & reserve `settlement_in_flight` under lock.
+    let (selected_rail, pay_to, expected_units) = {
+        let mut sessions = shared.sessions.lock().expect("sessions lock");
+        let Some(state) = sessions.get_mut(&session_id) else {
+            return Err((
+                "unknown_session",
+                "cannot settle unknown session".to_owned(),
+            ));
+        };
+        if let Some(peer) = peer_pubkey
+            && state.buyer_pubkey != *peer
+        {
+            return Err((
+                "buyer_identity_mismatch",
+                "SettleSession sender does not match session buyer identity".to_owned(),
+            ));
+        }
+        if state.accounting.cumulative_verified_slices() == 0 {
+            return Err((
+                "settlement_failed",
+                "cannot settle session with zero verified slices".to_owned(),
+            ));
+        }
+        if let Some(existing) = &state.settled_ref {
+            return Ok(existing.clone());
+        }
+        if state.settlement_in_flight {
+            return Err((
+                "settlement_in_flight",
+                "settlement already in progress for session".to_owned(),
+            ));
+        }
+
+        state.settlement_in_flight = true;
+        (
+            state.selected_rail.clone(),
+            state.pay_to.clone(),
+            state.accounting.cumulative_units(),
+        )
     };
-    if let Some(peer) = peer_pubkey
-        && state.buyer_pubkey != *peer
-    {
-        return Err((
-            "buyer_identity_mismatch",
-            "SettleSession sender does not match session buyer identity".to_owned(),
-        ));
-    }
-    if state.accounting.cumulative_verified_slices() == 0 {
-        return Err((
-            "settlement_failed",
-            "cannot settle session with zero verified slices".to_owned(),
-        ));
-    }
-    if let Some(existing) = &state.settled_ref {
-        return Ok(existing.clone());
-    }
 
-    let settled = {
-        let mut verifier = shared.verifier.lock().expect("verifier lock");
-        verifier
-            .settle_session(session_id, &state.selected_rail, &state.pay_to)
-            .map_err(|e| ("settlement_failed", e.to_string()))?
+    let mut guard = SettleInFlightGuard {
+        shared: Arc::clone(shared),
+        session_id,
+        armed: true,
     };
 
-    if settled.rail != state.selected_rail || settled.amount != state.accounting.cumulative_units()
-    {
-        return Err((
-            "settlement_failed",
-            "settled rail or amount does not match host SessionAccounting".to_owned(),
-        ));
-    }
+    // Phase 2: Execute facilitator /verify + /settle outside `shared.sessions`.
+    let settle_res = if let Some(ref x402) = shared.x402_verifier {
+        x402.settle_session_async(session_id, &selected_rail, &pay_to)
+            .await
+    } else {
+        let shared_for_settle = Arc::clone(shared);
+        let rail_for_settle = selected_rail.clone();
+        let pay_to_for_settle = pay_to.clone();
 
-    state.settled_ref = Some(settled.clone());
-    Ok(settled)
+        tokio::task::spawn_blocking(move || {
+            let mut verifier = shared_for_settle.verifier.lock().expect("verifier lock");
+            verifier.settle_session(session_id, &rail_for_settle, &pay_to_for_settle)
+        })
+        .await
+        .map_err(|join_err| {
+            (
+                "settlement_failed",
+                format!("settlement task failed: {join_err}"),
+            )
+        })?
+    };
+
+    let settled = match settle_res {
+        Ok(ref_val) => ref_val,
+        Err(e) => return Err(("settlement_failed", e.to_string())),
+    };
+
+    // Phase 3: Re-acquire `shared.sessions`, verify rail & amount against current accounting, commit.
+    let result = {
+        let mut sessions = shared.sessions.lock().expect("sessions lock");
+        let Some(state) = sessions.get_mut(&session_id) else {
+            return Err((
+                "unknown_session",
+                "session disappeared during settlement".to_owned(),
+            ));
+        };
+        if let Some(existing) = &state.settled_ref {
+            state.settlement_in_flight = false;
+            return Ok(existing.clone());
+        }
+        if settled.rail != state.selected_rail
+            || settled.amount != state.accounting.cumulative_units()
+            || settled.amount != expected_units
+        {
+            state.settlement_in_flight = false;
+            return Err((
+                "settlement_failed",
+                "settled rail or amount does not match host SessionAccounting".to_owned(),
+            ));
+        }
+
+        state.settled_ref = Some(settled.clone());
+        state.settlement_in_flight = false;
+        Ok(settled)
+    };
+
+    guard.armed = false;
+    result
 }
 
 fn validate_and_countersign_inner(

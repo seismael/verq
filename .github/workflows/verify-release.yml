@@ -1,0 +1,99 @@
+name: Verify Release Vectors
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-release:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'v0.2.0'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSRV >= 1.91)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python conformance dependencies
+        run: pip install cbor2 cryptography blake3
+
+      - name: Build verq-cli release binary
+        run: cargo build --release --locked -p verq-cli
+
+      - name: Verify v0.2.0 release asset metadata and SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v0.2.0 \
+            --repo ${{ github.repository }} \
+            --json tagName,isDraft,assets \
+            | python -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          if data.get("isDraft"):
+              print("Release v0.2.0 is still a draft", file=sys.stderr)
+              sys.exit(1)
+          assets = {a["name"]: a for a in data.get("assets", [])}
+          required = [
+              "SHA256SUMS.txt",
+              "gate5_bundle.cbor",
+              "gate5_tag2_bundle.cbor",
+              "gate5_v02_subcent_bundle.cbor",
+              "gate5_live_iroh_bundle.cbor",
+              "gate5_x402_sepolia_bundle.cbor",
+          ]
+          missing = [name for name in required if name not in assets or assets[name].get("size", 0) <= 0]
+          if missing:
+              print("Missing or empty release assets:", ", ".join(missing), file=sys.stderr)
+              sys.exit(1)
+          print("Verified release assets:", ", ".join(required))
+          '
+
+      - name: Download and verify v0.2.0 release vectors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p vectors
+          gh release download v0.2.0 \
+            --repo ${{ github.repository }} \
+            --dir vectors \
+            --pattern 'gate5_*.cbor' \
+            --pattern 'SHA256SUMS.txt'
+          python -c 'import hashlib, pathlib, sys; root = pathlib.Path("vectors"); lines = [l.strip() for l in (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines() if l.strip()]; bad = [name for digest, name in (l.split(None, 1) for l in lines) if not (root / name).is_file() or hashlib.sha256((root / name).read_bytes()).hexdigest() != digest.lower()]; sys.exit(bool(bad) and (print("SHA-256 mismatch:", ", ".join(bad), file=sys.stderr) or 1))'
+
+      - name: Verify downloaded v0.2.0 CBOR vectors with release CLI and Python
+        run: |
+          shopt -s nullglob
+          vectors=(vectors/gate5_*.cbor)
+          if [ "${#vectors[@]}" -eq 0 ]; then
+            echo "No vectors/gate5_*.cbor files found" >&2
+            exit 1
+          fi
+          verq_bin="./target/release/verq"
+          if [ ! -x "$verq_bin" ] && [ -x "${verq_bin}.exe" ]; then
+            verq_bin="${verq_bin}.exe"
+          fi
+          for v in "${vectors[@]}"; do
+            "$verq_bin" verify "$v"
+            python conformance/python/verify_receipt.py "$v"
+          done
+
+      - name: Clean up downloaded verification artifacts
+        if: always()
+        run: |
+          rm -rf vectors
+          rm -f RELEASE_NOTES_v0.2.0.md
