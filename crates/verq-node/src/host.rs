@@ -1,23 +1,32 @@
-//! Live `iroh 1.7` QUIC host serving a disk-backed or memory-backed `BaoBlob` (`iroh_blobs::Hash`)
-//! under single-connection ALPN `verq-market/0` (supporting v0.1 per-slice & v0.2 scaled offers).
+//! Security-hardened live `iroh 1.7` QUIC host (`verq-market/0`):
+//! - Binds `iroh::SecretKey` directly to `Ed25519Identity` so TLS 1.3 authenticates host & buyer keys.
+//! - Enforces `RangeRequest.buyer_key_id == derive_key_id(conn.remote_id())` and locks `buyer_nonce`.
+//! - Gates `AimdCreditWindow` credit release strictly behind `HostVoucherVerifier::verify_voucher`.
+//! - Executes host-authoritative settlement (`SettleSession` or unilateral ghosting recovery).
+//! - Validates EVERY `ReceiptBody` field + `buyer_ack_sig` via `validate_receipt_against_session`
+//!   before countersigning `host_sig`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointAddr, Watcher};
+use iroh::{Endpoint, EndpointAddr, SecretKey, Watcher};
 use tokio::task::JoinHandle;
 use verq_core::accounting::{AimdCreditWindow, SessionAccounting};
-use verq_core::{Digest32, QuoteId, SLICE_QUANTUM_BYTES, SessionId};
+use verq_core::{Digest32, KeyId, Nonce16, QuoteId, SLICE_QUANTUM_BYTES, SessionId};
 use verq_market::{
-    CreditWindowParams, Ed25519Identity, Quote, QuoteBody, RailOffer, RangeRequest, SlaCommitment,
-    SliceAck, ValidityWindow, compute_slice_ack_mac,
+    ByteRange, CreditWindowParams, ED25519_ALG_ID, Ed25519Identity, ExpectedSessionReceipt,
+    FreeHostVerifier, HostVoucherVerifier, Quote, QuoteBody, RailOffer, RangeRequest, Receipt,
+    SettlementRef, SlaCommitment, SliceAck, ValidityWindow, compute_slice_ack_mac, derive_key_id,
     types::{MARKET_SCHEMA_VERSION_V1, MARKET_SCHEMA_VERSION_V2},
+    validate_receipt_against_session,
 };
 
 use crate::bao::BaoBlob;
+use crate::settlement_hook::TestnetHostVerifier;
 use crate::wire::{
     ControlMessage, derive_connection_exporter_secret, read_control_msg, write_control_msg,
     write_data_stream_payload,
@@ -41,7 +50,7 @@ pub enum FaultMode {
 }
 
 /// Configuration for spawning a live `IrohHost` (CLI or programmatic).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct HostConfig {
     pub identity: Ed25519Identity,
     pub quote_id: QuoteId,
@@ -55,18 +64,27 @@ pub struct HostConfig {
     pub bind_addr: Option<SocketAddr>,
     pub use_relays: bool,
     pub fault: FaultMode,
+    /// Optional custom host-side payment voucher verifier & settler (e.g. `X402HostVerifier`).
+    /// When `None`: uses `FreeHostVerifier` if `ask_rate == 0`, else `TestnetHostVerifier`.
+    pub verifier: Option<Box<dyn HostVoucherVerifier>>,
 }
 
 /// Persistent session state surviving across QUIC reconnects.
 #[derive(Debug)]
 struct PersistentHostSession {
     selected_rail: String,
+    pay_to: Vec<u8>,
+    buyer_nonce: Nonce16,
+    buyer_key_id: KeyId,
+    buyer_pubkey: [u8; 32],
     credit_window: AimdCreditWindow,
     accounting: SessionAccounting,
     highest_sent_slice: u64,
     unacked_retry_count: u32,
     total_bytes_sent: u64,
     last_credit_release_bytes: u64,
+    last_ack_mac: Option<Digest32>,
+    settled_ref: Option<SettlementRef>,
 }
 
 #[derive(Debug)]
@@ -77,6 +95,7 @@ struct HostShared {
     fault: FaultMode,
     fault_fired: AtomicBool,
     sessions: Mutex<HashMap<SessionId, PersistentHostSession>>,
+    verifier: Mutex<Box<dyn HostVoucherVerifier>>,
     last_exporter_secret: Mutex<Option<[u8; 32]>>,
 }
 
@@ -89,7 +108,7 @@ pub struct IrohHost {
 }
 
 impl IrohHost {
-    /// Convenience loopback spawner retained for v0.1 automated test suites (`rate_unit_slices = 1`).
+    /// Convenience loopback spawner retained for automated test suites (`rate_unit_slices = 1`).
     pub async fn spawn(
         identity: Ed25519Identity,
         blob: BaoBlob,
@@ -99,6 +118,7 @@ impl IrohHost {
         credit_window: CreditWindowParams,
         fault: FaultMode,
     ) -> Result<Self, NodeError> {
+        let now_ms = unix_now_ms()?;
         Self::spawn_with_config(HostConfig {
             identity,
             quote_id: [0xA9; 16],
@@ -109,17 +129,19 @@ impl IrohHost {
             pay_to,
             credit_window,
             validity: ValidityWindow {
-                not_before_ms: 1_766_000_000_000,
-                not_after_ms: 1_766_999_999_999,
+                not_before_ms: now_ms.saturating_sub(60_000),
+                not_after_ms: now_ms.saturating_add(3_600_000),
             },
             bind_addr: Some(([127, 0, 0, 1], 0).into()),
             use_relays: false,
             fault,
+            verifier: None,
         })
         .await
     }
 
-    /// Spawns a live `iroh` QUIC host configured for local, LAN, or relay-assisted NAT traversal.
+    /// Spawns a live `iroh` QUIC host configured with TLS-bound `Ed25519Identity` and
+    /// host-side voucher verification.
     pub async fn spawn_with_config(config: HostConfig) -> Result<Self, NodeError> {
         let offer = RailOffer::scaled(
             config.rail,
@@ -146,11 +168,21 @@ impl IrohHost {
             },
             validity: config.validity,
             host_key_id: config.identity.key_id(),
+            total_bytes: config.blob.total_bytes(),
         };
         let quote = config.identity.sign_quote(quote_body)?;
 
+        let verifier: Box<dyn HostVoucherVerifier> = match config.verifier {
+            Some(v) => v,
+            None if config.ask_rate_per_slice == 0 => Box::new(FreeHostVerifier::default()),
+            None => Box::new(TestnetHostVerifier::new()),
+        };
+
+        let secret_key = SecretKey::from_bytes(&config.identity.secret_seed_bytes());
         let endpoint = if config.use_relays {
-            let mut builder = Endpoint::builder(presets::N0).alpns(vec![VERQ_MARKET_ALPN.to_vec()]);
+            let mut builder = Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(vec![VERQ_MARKET_ALPN.to_vec()]);
             if let Some(addr) = config.bind_addr {
                 builder = builder
                     .bind_addr(addr)
@@ -165,6 +197,7 @@ impl IrohHost {
                 .bind_addr
                 .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
             Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
                 .bind_addr(addr)
                 .map_err(|e| NodeError::Transport(format!("host bind_addr failed: {e}")))?
                 .alpns(vec![VERQ_MARKET_ALPN.to_vec()])
@@ -180,6 +213,7 @@ impl IrohHost {
             fault: config.fault,
             fault_fired: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
+            verifier: Mutex::new(verifier),
             last_exporter_secret: Mutex::new(None),
         });
 
@@ -228,6 +262,30 @@ impl IrohHost {
             .expect("exporter lock")
     }
 
+    /// Returns total net settlement transactions executed by the host's `HostVoucherVerifier`.
+    #[must_use]
+    pub fn verifier_settlement_tx_count(&self) -> u64 {
+        self.shared
+            .verifier
+            .lock()
+            .expect("verifier lock")
+            .settlement_tx_count()
+    }
+
+    /// Unilaterally settles the highest verified payment voucher recorded for `session_id`
+    /// (enabling full host payment recovery even if a buyer disconnects/ghosts mid-transfer).
+    pub fn settle_session_unilaterally(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SettlementRef, NodeError> {
+        settle_session_inner(&self.shared, *session_id, None).map_err(|(code, message)| {
+            NodeError::RemoteError {
+                code: code.to_owned(),
+                message,
+            }
+        })
+    }
+
     /// Returns `(verified_slices, verified_bytes, last_credit_release_bytes, unpaid_in_flight)`
     /// for `session_id`, if active.
     #[must_use]
@@ -251,6 +309,7 @@ impl IrohHost {
 }
 
 async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<(), NodeError> {
+    let peer_pubkey: [u8; 32] = *conn.remote_id().as_bytes();
     let exporter_secret = derive_connection_exporter_secret(&conn)?;
     *shared.last_exporter_secret.lock().expect("exporter lock") = Some(exporter_secret);
 
@@ -262,17 +321,11 @@ async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<
     while let Some(msg) = read_control_msg(&mut ctrl_recv).await? {
         match msg {
             ControlMessage::GetQuote => {
-                write_control_msg(
-                    &mut ctrl_send,
-                    &ControlMessage::Quote {
-                        quote: shared.quote.clone(),
-                        total_bytes: shared.blob.total_bytes(),
-                        total_slices: shared.blob.total_slices(),
-                    },
-                )
-                .await?;
+                write_control_msg(&mut ctrl_send, &ControlMessage::Quote(shared.quote.clone()))
+                    .await?;
             }
-            ControlMessage::RangeRequest(req) => match authorize_range(&shared, &req) {
+            ControlMessage::RangeRequest(req) => match authorize_range(&shared, &peer_pubkey, &req)
+            {
                 Ok(()) => {
                     write_control_msg(
                         &mut ctrl_send,
@@ -348,7 +401,7 @@ async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<
                 }
             },
             ControlMessage::SliceAck(ack) => {
-                match apply_slice_ack(&shared, &exporter_secret, &ack) {
+                match apply_slice_ack(&shared, &peer_pubkey, &exporter_secret, &ack) {
                     Ok((credit_release_bytes, active_window_bytes)) => {
                         write_control_msg(
                             &mut ctrl_send,
@@ -371,13 +424,44 @@ async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<
                     }
                 }
             }
+            ControlMessage::SettleSession { session_id } => {
+                match settle_session_inner(&shared, session_id, Some(&peer_pubkey)) {
+                    Ok(settled) => {
+                        write_control_msg(&mut ctrl_send, &ControlMessage::SessionSettled(settled))
+                            .await?;
+                    }
+                    Err((code, message)) => {
+                        write_control_msg(
+                            &mut ctrl_send,
+                            &ControlMessage::Error {
+                                code: code.to_owned(),
+                                message,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
             ControlMessage::FinalizeReceipt(mut receipt) => {
-                shared.identity.countersign_receipt_as_host(&mut receipt)?;
-                write_control_msg(
-                    &mut ctrl_send,
-                    &ControlMessage::ReceiptCountersigned(receipt),
-                )
-                .await?;
+                match validate_and_countersign_inner(&shared, &peer_pubkey, &mut receipt) {
+                    Ok(()) => {
+                        write_control_msg(
+                            &mut ctrl_send,
+                            &ControlMessage::ReceiptCountersigned(receipt),
+                        )
+                        .await?;
+                    }
+                    Err((code, message)) => {
+                        write_control_msg(
+                            &mut ctrl_send,
+                            &ControlMessage::Error {
+                                code: code.to_owned(),
+                                message,
+                            },
+                        )
+                        .await?;
+                    }
+                }
             }
             _ => {
                 write_control_msg(
@@ -395,7 +479,11 @@ async fn handle_connection(conn: Connection, shared: Arc<HostShared>) -> Result<
     Ok(())
 }
 
-fn authorize_range(shared: &HostShared, req: &RangeRequest) -> Result<(), (&'static str, String)> {
+fn authorize_range(
+    shared: &HostShared,
+    peer_pubkey: &[u8; 32],
+    req: &RangeRequest,
+) -> Result<(), (&'static str, String)> {
     if req.quote_id != shared.quote.body.quote_id || req.content_id != shared.quote.body.content_id
     {
         return Err((
@@ -403,6 +491,15 @@ fn authorize_range(shared: &HostShared, req: &RangeRequest) -> Result<(), (&'sta
             "quote_id or content_id mismatch".to_owned(),
         ));
     }
+
+    let expected_buyer_key_id = derive_key_id(ED25519_ALG_ID, peer_pubkey);
+    if req.buyer_key_id != expected_buyer_key_id {
+        return Err((
+            "buyer_identity_mismatch",
+            "RangeRequest.buyer_key_id does not match TLS peer identity".to_owned(),
+        ));
+    }
+
     let Some(offer) = shared.quote.body.find_offer(&req.selected_rail) else {
         return Err(("invalid_rail", "selected_rail not in Quote".to_owned()));
     };
@@ -415,32 +512,61 @@ fn authorize_range(shared: &HostShared, req: &RangeRequest) -> Result<(), (&'sta
         return Err(("invalid_range", "slice range out of bounds".to_owned()));
     }
 
-    let initial_accounting =
-        SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices).map_err(
-            |_| {
-                (
-                    "invalid_quote",
-                    "invalid rate_unit_slices in Quote".to_owned(),
-                )
-            },
-        )?;
-
     let mut sessions = shared.sessions.lock().expect("sessions lock");
-    let state = sessions
-        .entry(req.session_id)
-        .or_insert_with(|| PersistentHostSession {
-            selected_rail: req.selected_rail.clone(),
-            credit_window: AimdCreditWindow::new(
-                shared.quote.body.credit_window.initial_bytes,
-                shared.quote.body.credit_window.max_bytes,
-            ),
-            accounting: initial_accounting,
-            highest_sent_slice: 0,
-            unacked_retry_count: 0,
-            total_bytes_sent: 0,
-            last_credit_release_bytes: 0,
-        });
+    let state = match sessions.entry(req.session_id) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let now_ms = unix_now_ms().map_err(|e| ("clock_error", e.to_string()))?;
+            if now_ms < shared.quote.body.validity.not_before_ms
+                || now_ms > shared.quote.body.validity.not_after_ms
+            {
+                return Err((
+                    "quote_expired",
+                    "Quote is expired or not yet valid".to_owned(),
+                ));
+            }
 
+            let initial_accounting =
+                SessionAccounting::new_scaled(offer.ask_rate_per_slice, offer.rate_unit_slices)
+                    .map_err(|_| {
+                        (
+                            "invalid_quote",
+                            "invalid rate_unit_slices in Quote".to_owned(),
+                        )
+                    })?;
+            entry.insert(PersistentHostSession {
+                selected_rail: req.selected_rail.clone(),
+                pay_to: offer.pay_to.clone(),
+                buyer_nonce: req.buyer_nonce,
+                buyer_key_id: req.buyer_key_id,
+                buyer_pubkey: *peer_pubkey,
+                credit_window: AimdCreditWindow::new(
+                    shared.quote.body.credit_window.initial_bytes,
+                    shared.quote.body.credit_window.max_bytes,
+                ),
+                accounting: initial_accounting,
+                highest_sent_slice: 0,
+                unacked_retry_count: 0,
+                total_bytes_sent: 0,
+                last_credit_release_bytes: 0,
+                last_ack_mac: None,
+                settled_ref: None,
+            })
+        }
+    };
+
+    if state.buyer_pubkey != *peer_pubkey || state.buyer_key_id != req.buyer_key_id {
+        return Err((
+            "buyer_identity_mismatch",
+            "session buyer identity does not match authenticated TLS peer".to_owned(),
+        ));
+    }
+    if state.buyer_nonce != req.buyer_nonce {
+        return Err((
+            "buyer_nonce_mismatch",
+            "RangeRequest buyer_nonce changed mid-session".to_owned(),
+        ));
+    }
     if state.selected_rail != req.selected_rail {
         return Err(("invalid_rail", "rail changed mid-session".to_owned()));
     }
@@ -493,17 +619,31 @@ fn authorize_range(shared: &HostShared, req: &RangeRequest) -> Result<(), (&'sta
 
 fn apply_slice_ack(
     shared: &HostShared,
+    peer_pubkey: &[u8; 32],
     exporter_secret: &[u8; 32],
     ack: &SliceAck,
 ) -> Result<(u64, u32), (&'static str, String)> {
+    ack.validate().map_err(|e| ("invalid_ack", e.to_string()))?;
     if ack.content_id != shared.quote.body.content_id {
         return Err(("invalid_ack", "ContentId mismatch".to_owned()));
+    }
+
+    let mut sessions = shared.sessions.lock().expect("sessions lock");
+    let Some(state) = sessions.get_mut(&ack.session_id) else {
+        return Err(("unknown_session", "session not initialized".to_owned()));
+    };
+    if state.buyer_pubkey != *peer_pubkey {
+        return Err((
+            "buyer_identity_mismatch",
+            "SliceAck sender does not match session buyer identity".to_owned(),
+        ));
     }
 
     let expected_mac = compute_slice_ack_mac(
         exporter_secret,
         &ack.session_id,
         &ack.content_id,
+        &state.buyer_nonce,
         ack.cumulative_verified_slices,
         ack.cumulative_verified_bytes,
         ack.cumulative_billable_units,
@@ -515,13 +655,9 @@ fn apply_slice_ack(
         ));
     }
 
-    let mut sessions = shared.sessions.lock().expect("sessions lock");
-    let Some(state) = sessions.get_mut(&ack.session_id) else {
-        return Err(("unknown_session", "session not initialized".to_owned()));
-    };
-
-    let delta = state
-        .accounting
+    // Stage accounting update first so invalid/missing vouchers never mutate host state or release credit.
+    let mut staged_accounting = state.accounting.clone();
+    let delta = staged_accounting
         .apply_ack(
             ack.cumulative_verified_slices,
             ack.cumulative_verified_bytes,
@@ -529,16 +665,147 @@ fn apply_slice_ack(
         )
         .map_err(|e| ("protocol_violation", format!("{e:?}")))?;
 
+    {
+        let mut verifier = shared.verifier.lock().expect("verifier lock");
+        verifier
+            .verify_voucher(
+                ack.session_id,
+                &state.selected_rail,
+                &state.pay_to,
+                ack.cumulative_billable_units,
+                ack.payment_voucher.as_deref(),
+            )
+            .map_err(|e| ("payment_voucher_invalid", e.to_string()))?;
+    }
+
+    state.accounting = staged_accounting;
     if delta.delta_slices > 0 {
         state.unacked_retry_count = 0;
     }
     state.credit_window.on_flow_ack(delta.credit_release_bytes);
     state.last_credit_release_bytes = delta.credit_release_bytes;
+    state.last_ack_mac = Some(ack.session_binding_mac);
 
     Ok((
         delta.credit_release_bytes,
         state.credit_window.active_window_bytes(),
     ))
+}
+
+fn settle_session_inner(
+    shared: &HostShared,
+    session_id: SessionId,
+    peer_pubkey: Option<&[u8; 32]>,
+) -> Result<SettlementRef, (&'static str, String)> {
+    let mut sessions = shared.sessions.lock().expect("sessions lock");
+    let Some(state) = sessions.get_mut(&session_id) else {
+        return Err((
+            "unknown_session",
+            "cannot settle unknown session".to_owned(),
+        ));
+    };
+    if let Some(peer) = peer_pubkey
+        && state.buyer_pubkey != *peer
+    {
+        return Err((
+            "buyer_identity_mismatch",
+            "SettleSession sender does not match session buyer identity".to_owned(),
+        ));
+    }
+    if state.accounting.cumulative_verified_slices() == 0 {
+        return Err((
+            "settlement_failed",
+            "cannot settle session with zero verified slices".to_owned(),
+        ));
+    }
+    if let Some(existing) = &state.settled_ref {
+        return Ok(existing.clone());
+    }
+
+    let settled = {
+        let mut verifier = shared.verifier.lock().expect("verifier lock");
+        verifier
+            .settle_session(session_id, &state.selected_rail, &state.pay_to)
+            .map_err(|e| ("settlement_failed", e.to_string()))?
+    };
+
+    if settled.rail != state.selected_rail || settled.amount != state.accounting.cumulative_units()
+    {
+        return Err((
+            "settlement_failed",
+            "settled rail or amount does not match host SessionAccounting".to_owned(),
+        ));
+    }
+
+    state.settled_ref = Some(settled.clone());
+    Ok(settled)
+}
+
+fn validate_and_countersign_inner(
+    shared: &HostShared,
+    peer_pubkey: &[u8; 32],
+    receipt: &mut Receipt,
+) -> Result<(), (&'static str, String)> {
+    let sessions = shared.sessions.lock().expect("sessions lock");
+    let Some(state) = sessions.get(&receipt.body.session_id) else {
+        return Err((
+            "receipt_validation_failed",
+            "unknown session_id: host refuses blind countersigning".to_owned(),
+        ));
+    };
+    if state.buyer_pubkey != *peer_pubkey {
+        return Err((
+            "buyer_identity_mismatch",
+            "FinalizeReceipt sender does not match session buyer identity".to_owned(),
+        ));
+    }
+    let Some(last_mac) = state.last_ack_mac.as_ref() else {
+        return Err((
+            "receipt_validation_failed",
+            "no verified SliceAck recorded for session".to_owned(),
+        ));
+    };
+    let Some(settled) = state.settled_ref.as_ref() else {
+        return Err((
+            "receipt_validation_failed",
+            "session must be settled via SettleSession before countersigning".to_owned(),
+        ));
+    };
+
+    let verified_bytes = state.accounting.cumulative_verified_bytes();
+    let expected = ExpectedSessionReceipt {
+        session_id: &receipt.body.session_id,
+        buyer_nonce: &state.buyer_nonce,
+        buyer_pubkey: &state.buyer_pubkey,
+        expected_verified_slices: state.accounting.cumulative_verified_slices(),
+        expected_verified_bytes: verified_bytes,
+        expected_verified_range: ByteRange {
+            start: 0,
+            end: verified_bytes,
+        },
+        expected_session_binding_mac: last_mac,
+        expected_settlement_ref: settled,
+    };
+
+    validate_receipt_against_session(
+        &shared.quote,
+        receipt,
+        &shared.identity.public_key_bytes(),
+        &expected,
+    )
+    .map_err(|e| ("receipt_validation_failed", e.to_string()))?;
+
+    shared
+        .identity
+        .countersign_receipt_as_host(receipt)
+        .map_err(|e| ("receipt_validation_failed", e.to_string()))
+}
+
+fn unix_now_ms() -> Result<u64, NodeError> {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| NodeError::Wire(format!("system clock error: {e}")))?;
+    u64::try_from(dur.as_millis()).map_err(|_| NodeError::Wire("timestamp overflow".to_owned()))
 }
 
 fn ct_eq_32(a: &Digest32, b: &Digest32) -> bool {

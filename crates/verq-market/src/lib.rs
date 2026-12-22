@@ -1,9 +1,9 @@
-//! VERQ Market Vocabulary (`verq-market/0.2`).
+//! VERQ Market Vocabulary (`verq-market/0.2`, backwards-compatible with `v0.1` wire concepts).
 //!
 //! Implements the 4 canonical wire messages (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`)
 //! encoded in Deterministic CBOR (RFC 8949 §4.2.1), native 16 KiB BLAKE3 `bao-tree` verified
-//! range proofs (bit-for-bit root parity with `iroh_blobs::Hash`), cumulative session-voucher
-//! settlement, and bounded-credit host/buyer transfer sessions.
+//! range proofs (bit-for-bit root parity with `iroh_blobs::Hash`), host-verified cumulative
+//! session vouchers, and bounded-credit host/buyer transfer sessions.
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +26,9 @@ pub enum MarketError {
     #[error("invalid protocol field: {0}")]
     InvalidField(&'static str),
 
+    #[error("quote is expired or not yet valid for live session start")]
+    QuoteExpiredOrNotYetValid,
+
     #[error("cryptographic verification failed: {0}")]
     CryptoFailed(&'static str),
 
@@ -39,6 +42,12 @@ pub enum MarketError {
         requested_bytes: u64,
         available_bytes: u64,
     },
+
+    #[error("payment voucher rejected: {0}")]
+    PaymentVoucherInvalid(String),
+
+    #[error("receipt failed host-side session validation: {0}")]
+    ReceiptValidationFailed(&'static str),
 
     #[error("settlement deposit cap exceeded: cumulative {cumulative_units} > cap {deposit_cap}")]
     DepositCapExceeded {
@@ -73,10 +82,14 @@ pub use bao::{
 };
 pub use crypto::{
     DST_KEY_ID, DST_QUOTE_SIG, DST_RECEIPT_SIG, DST_SLICE_ACK_MAC, ED25519_ALG_ID, Ed25519Identity,
-    compute_slice_ack_mac, derive_key_id, verify_quote_offline, verify_receipt_offline,
+    ExpectedSessionReceipt, compute_slice_ack_mac, derive_key_id, validate_receipt_against_session,
+    verify_quote_live, verify_quote_offline, verify_receipt_offline,
 };
 pub use engine::{BaoRangeBatch, BuyerSession, HostSession};
-pub use settlement::{FreeRailAdapter, SessionVoucherAdapter, SettlementAdapter};
+pub use settlement::{
+    DST_SESSION_VOUCHER, FreeHostVerifier, FreeRailAdapter, HostVoucherVerifier,
+    SessionVoucherAdapter, SettlementAdapter, SignedVoucherHostVerifier,
+};
 pub use types::{
     ByteRange, CreditWindowParams, Quote, QuoteBody, RailOffer, RangeRequest, Receipt, ReceiptBody,
     SettlementRef, SlaCommitment, SliceAck, ValidityWindow, VerificationBundle,

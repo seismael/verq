@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security — `verq-market/0.2` Hardening & Host-Side `x402` Settlement
+- **Signed `QuoteBody.total_bytes` (Key `10`):** Added mandatory `total_bytes >= 1` inside signed `QuoteBody` so out-of-band `Quote`s and offline auditors verify exact full vs. partial transfers (`receipt.body.verified_range.end <= quote.body.total_bytes`).
+- **Host-Side `x402` v2 EIP-3009 Settlement (`verq-node`):** Reversed settlement execution so buyers sign cumulative EIP-3009 authorizations on every paid `SliceAck` (fixed per-session 32-byte `nonce`, `value = cumulative_billable_units`) and the **host** verifies and executes `POST /verify` + `POST /settle`, including unilateral settlement recovery when a buyer ghosts mid-transfer.
+- **Payment-Voucher-Gated Credit Release & `buyer_nonce`-Bound `SliceAck` MACs (`verq-market`):** Added optional `SliceAck` key `7: payment_voucher` (omitted on free rails, mandatory on paid rails) and bound `buyer_nonce` into `compute_slice_ack_mac`. Hosts now verify `payment_voucher` via `HostVoucherVerifier` before releasing `AimdCreditWindow` credit.
+- **TLS 1.3 Peer Identity Binding & Zero Blind Countersigning:** Bound `IrohBuyer`'s `iroh::Endpoint` key directly to `Ed25519Identity::secret_seed_bytes()` so hosts authenticate `buyer_key_id` against `conn.remote_id()`, enforce `buyer_nonce` continuity, and run `validate_receipt_against_session` before countersigning `host_sig`.
+- **Live `Quote.validity` Clock Check:** Added `verify_quote_live(..., now_ms)` for live session setup (offline auditing remains non-expiring).
+- **Adversarial & Hardened Test Suites:** Added `crates/verq-market/tests/security_and_v02_gates.rs` (with shared `tests/common/mod.rs`) and `crates/verq-node/tests/adversarial_iroh_gates.rs`; regenerated all 5 Golden Test Vectors for the hardened wire format.
+
 ### Added — `verq-market/0.2` Scaled Sub-Cent Pricing & 5 GiB Release Benchmark
 - **Scaled `RailOffer` Pricing (`verq-market/0.2`, backwards-compatible with `v0.1`):** Added optional `RailOffer` key `4: rate_unit_slices >= 2` (permitted only on `QuoteBody.version = 2` for paid offers; omitted when `1` or free). Enables exact `$0.01–$0.05/GiB` USDC pricing (`20000 / 65536` slices = `$0.02/GiB`).
 - **Overflow-Free Cumulative Ceiling Billing (`verq-core`):** Added `compute_scaled_cumulative_units`, `SessionAccounting::new_scaled`, and `SessionAccounting::resume_scaled` using decomposed `u128` arithmetic guaranteed never to overflow for Tag 2 rates.

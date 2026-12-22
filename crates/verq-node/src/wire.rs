@@ -1,8 +1,13 @@
 //! Async length-prefixed framing for Control Stream 0 and Data Streams 1..N over `iroh::endpoint::Connection`,
 //! plus shared TLS exporter key extraction (`Connection::export_keying_material`).
+//!
+//! `ControlMessage::Quote` carries ONLY the signed `Quote` (whose `QuoteBody` commits to `total_bytes`);
+//! no unsigned file lengths travel on the wire.
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use verq_market::{Quote, RangeRequest, Receipt, SliceAck};
+use verq_core::SessionId;
+use verq_market::cbor::{decode_exact_value, encode_canonical_value};
+use verq_market::{Quote, RangeRequest, Receipt, SettlementRef, SliceAck};
 
 use crate::{NodeError, TLS_EXPORTER_CONTEXT, TLS_EXPORTER_LABEL};
 
@@ -18,19 +23,17 @@ const TAG_RANGE_REQUEST: u8 = 0x03;
 const TAG_RANGE_ACCEPTED: u8 = 0x04;
 const TAG_SLICE_ACK: u8 = 0x05;
 const TAG_ACK_ACCEPTED: u8 = 0x06;
-const TAG_FINALIZE_RECEIPT: u8 = 0x07;
-const TAG_RECEIPT_COUNTERSIGNED: u8 = 0x08;
+const TAG_SETTLE_SESSION: u8 = 0x07;
+const TAG_SESSION_SETTLED: u8 = 0x08;
+const TAG_FINALIZE_RECEIPT: u8 = 0x09;
+const TAG_RECEIPT_COUNTERSIGNED: u8 = 0x0A;
 const TAG_ERROR: u8 = 0x7F;
 
 /// Control-stream message exchanged on Stream 0 of the single `verq-market/0` QUIC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMessage {
     GetQuote,
-    Quote {
-        quote: Quote,
-        total_bytes: u64,
-        total_slices: u64,
-    },
+    Quote(Quote),
     RangeRequest(RangeRequest),
     RangeAccepted {
         start_slice: u64,
@@ -41,6 +44,10 @@ pub enum ControlMessage {
         credit_release_bytes: u64,
         active_window_bytes: u32,
     },
+    SettleSession {
+        session_id: SessionId,
+    },
+    SessionSettled(SettlementRef),
     FinalizeReceipt(Receipt),
     ReceiptCountersigned(Receipt),
     Error {
@@ -179,18 +186,7 @@ pub async fn read_data_stream_payload(
 fn encode_control_payload(msg: &ControlMessage) -> Result<(u8, Vec<u8>), NodeError> {
     match msg {
         ControlMessage::GetQuote => Ok((TAG_GET_QUOTE, Vec::new())),
-        ControlMessage::Quote {
-            quote,
-            total_bytes,
-            total_slices,
-        } => {
-            let quote_cbor = quote.encode_canonical()?;
-            let mut buf = Vec::with_capacity(16 + quote_cbor.len());
-            buf.extend_from_slice(&total_bytes.to_be_bytes());
-            buf.extend_from_slice(&total_slices.to_be_bytes());
-            buf.extend_from_slice(&quote_cbor);
-            Ok((TAG_QUOTE, buf))
-        }
+        ControlMessage::Quote(quote) => Ok((TAG_QUOTE, quote.encode_canonical()?)),
         ControlMessage::RangeRequest(req) => Ok((TAG_RANGE_REQUEST, req.encode_canonical()?)),
         ControlMessage::RangeAccepted {
             start_slice,
@@ -211,6 +207,13 @@ fn encode_control_payload(msg: &ControlMessage) -> Result<(u8, Vec<u8>), NodeErr
             buf.extend_from_slice(&active_window_bytes.to_be_bytes());
             Ok((TAG_ACK_ACCEPTED, buf))
         }
+        ControlMessage::SettleSession { session_id } => {
+            Ok((TAG_SETTLE_SESSION, session_id.to_vec()))
+        }
+        ControlMessage::SessionSettled(settlement_ref) => Ok((
+            TAG_SESSION_SETTLED,
+            encode_canonical_value(&settlement_ref.to_cbor_value())?,
+        )),
         ControlMessage::FinalizeReceipt(receipt) => {
             Ok((TAG_FINALIZE_RECEIPT, receipt.encode_canonical()?))
         }
@@ -231,19 +234,7 @@ fn encode_control_payload(msg: &ControlMessage) -> Result<(u8, Vec<u8>), NodeErr
 fn decode_control_payload(tag: u8, payload: &[u8]) -> Result<ControlMessage, NodeError> {
     match tag {
         TAG_GET_QUOTE => Ok(ControlMessage::GetQuote),
-        TAG_QUOTE => {
-            if payload.len() < 16 {
-                return Err(NodeError::Wire("truncated Quote frame".to_owned()));
-            }
-            let total_bytes = u64::from_be_bytes(payload[0..8].try_into().expect("8 bytes"));
-            let total_slices = u64::from_be_bytes(payload[8..16].try_into().expect("8 bytes"));
-            let quote = Quote::decode_canonical(&payload[16..])?;
-            Ok(ControlMessage::Quote {
-                quote,
-                total_bytes,
-                total_slices,
-            })
-        }
+        TAG_QUOTE => Ok(ControlMessage::Quote(Quote::decode_canonical(payload)?)),
         TAG_RANGE_REQUEST => Ok(ControlMessage::RangeRequest(
             RangeRequest::decode_canonical(payload)?,
         )),
@@ -271,6 +262,18 @@ fn decode_control_payload(tag: u8, payload: &[u8]) -> Result<ControlMessage, Nod
                     payload[8..12].try_into().expect("4 bytes"),
                 ),
             })
+        }
+        TAG_SETTLE_SESSION => {
+            let session_id: SessionId = payload
+                .try_into()
+                .map_err(|_| NodeError::Wire("SettleSession must be 16 bytes".to_owned()))?;
+            Ok(ControlMessage::SettleSession { session_id })
+        }
+        TAG_SESSION_SETTLED => {
+            let val = decode_exact_value(payload)?;
+            Ok(ControlMessage::SessionSettled(
+                SettlementRef::from_cbor_value(&val)?,
+            ))
         }
         TAG_FINALIZE_RECEIPT => Ok(ControlMessage::FinalizeReceipt(Receipt::decode_canonical(
             payload,

@@ -1,18 +1,28 @@
-//! Live Base Sepolia (and Base Mainnet) x402 v2 HTTP facilitator settlement adapter.
+//! Live Base Sepolia & Base Mainnet x402 v2 EIP-3009 payment vouchers (buyer-signed) and
+//! host-side HTTP facilitator verification & settlement (`X402HostVerifier`).
 //!
-//! Implements `verq_market::SettlementAdapter` using gasless EIP-3009 `TransferWithAuthorization`
-//! EIP-712 signatures (`k256` secp256k1 + `tiny-keccak`) submitted to an x402 v2 facilitator's
-//! `POST /verify` and `POST /settle` endpoints, embedding the live 32-byte Ethereum transaction
-//! hash directly into `ReceiptBody.settlement_ref.reference`.
+//! Protocol flow:
+//! 1. On each verified `SliceAck`, `X402BuyerVoucherAdapter` signs an EIP-3009
+//!    `TransferWithAuthorization` (`ExactEvmPayload`) for `cumulative_billable_units` using
+//!    one fixed deterministic 32-byte EIP-3009 nonce per `SessionId`.
+//! 2. `X402HostVerifier` verifies the secp256k1 EIP-712 signature, `to == pay_to`,
+//!    `value >= required_units`, time window, and single-nonce consistency locally BEFORE
+//!    releasing `AimdCreditWindow` credit (and optionally calls `POST /verify` on window 1).
+//! 3. At session close (or unilaterally if the buyer ghosts mid-transfer), `X402HostVerifier`
+//!    submits the highest verified voucher to `POST /verify` + `POST /settle`, embedding the
+//!    returned 32-byte Ethereum tx hash into `SettlementRef`. Because every voucher in the
+//!    session shares one EIP-3009 nonce, settling the final voucher permanently invalidates
+//!    all earlier vouchers on-chain.
 
 use core::fmt;
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
 use verq_core::SessionId;
-use verq_market::{MarketError, SettlementAdapter, SettlementRef};
+use verq_market::{HostVoucherVerifier, MarketError, SettlementAdapter, SettlementRef};
 
 /// Default community x402 v2 testnet facilitator endpoint.
 pub const DEFAULT_FACILITATOR_URL: &str = "https://x402.org/facilitator";
@@ -34,8 +44,8 @@ pub const BASE_MAINNET_USDC_NAME: &str = "USD Coin";
 /// Circle FiatTokenV2_2 EIP-712 domain version on Base Sepolia & Base Mainnet.
 pub const USDC_EIP712_VERSION: &str = "2";
 
-/// Default x402 authorization timeout window (5 minutes).
-const DEFAULT_MAX_TIMEOUT_SECONDS: u64 = 300;
+/// Default x402 authorization timeout window (10 minutes).
+const DEFAULT_MAX_TIMEOUT_SECONDS: u64 = 600;
 
 /// Clock-skew tolerance subtracted from `validAfter` (60 seconds).
 const VALID_AFTER_SKEW_SECONDS: u64 = 60;
@@ -43,119 +53,8 @@ const VALID_AFTER_SKEW_SECONDS: u64 = 60;
 /// HTTP timeout for facilitator `/verify` and `/settle` requests.
 const HTTP_TIMEOUT_SECONDS: u64 = 45;
 
-/// Configuration for `X402FacilitatorAdapter`.
-#[derive(Clone)]
-pub struct X402FacilitatorConfig {
-    /// Base URL of the x402 v2 facilitator (e.g., `https://x402.org/facilitator`
-    /// or `https://api.cdp.coinbase.com/platform/v2/x402`).
-    pub facilitator_url: String,
-    /// Optional Bearer token sent in `Authorization: Bearer <token>`.
-    pub bearer_token: Option<String>,
-    /// Canonical VERQ rail ID (e.g., `"x402:eip155:84532:USDC"`).
-    pub rail: String,
-    /// CAIP-2 EVM network ID (e.g., `"eip155:84532"`).
-    pub network: String,
-    /// EVM chain ID (e.g., `84532` for Base Sepolia).
-    pub chain_id: u64,
-    /// ERC-20 / EIP-3009 USDC contract address (20 bytes).
-    pub asset_address: [u8; 20],
-    /// EIP-712 token domain `name` (`"USDC"` on Base Sepolia, `"USD Coin"` on Base Mainnet).
-    pub token_name: String,
-    /// EIP-712 token domain `version` (`"2"`).
-    pub token_version: String,
-    /// Host beneficiary EVM address (20 bytes).
-    pub pay_to: [u8; 20],
-    /// Maximum cumulative atomic USDC units (`10^-6` USDC) allowed for this transfer.
-    pub deposit_cap: u128,
-    /// Buyer secp256k1 private key (32 bytes) funding the Base Sepolia USDC payment.
-    pub payer_private_key: [u8; 32],
-    /// EIP-3009 authorization lifetime in seconds (`validBefore = now + max_timeout_seconds`).
-    pub max_timeout_seconds: u64,
-    /// Whether to invoke `POST /verify` before `POST /settle`.
-    pub verify_before_settle: bool,
-}
-
-impl fmt::Debug for X402FacilitatorConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("X402FacilitatorConfig")
-            .field("facilitator_url", &self.facilitator_url)
-            .field("has_bearer_token", &self.bearer_token.is_some())
-            .field("rail", &self.rail)
-            .field("network", &self.network)
-            .field("chain_id", &self.chain_id)
-            .field("asset_address", &format_eip55_address(&self.asset_address))
-            .field("token_name", &self.token_name)
-            .field("token_version", &self.token_version)
-            .field("pay_to", &format_eip55_address(&self.pay_to))
-            .field("deposit_cap", &self.deposit_cap)
-            .field("max_timeout_seconds", &self.max_timeout_seconds)
-            .field("verify_before_settle", &self.verify_before_settle)
-            .finish_non_exhaustive()
-    }
-}
-
-impl X402FacilitatorConfig {
-    /// Builds a Base Sepolia (`eip155:84532`) USDC configuration with official Circle defaults.
-    pub fn base_sepolia(
-        facilitator_url: impl Into<String>,
-        pay_to: [u8; 20],
-        deposit_cap: u128,
-        payer_private_key: [u8; 32],
-    ) -> Result<Self, MarketError> {
-        let asset_address = parse_evm_address(BASE_SEPOLIA_USDC_ASSET)?;
-        Ok(Self {
-            facilitator_url: facilitator_url.into(),
-            bearer_token: None,
-            rail: BASE_SEPOLIA_RAIL.to_owned(),
-            network: BASE_SEPOLIA_NETWORK.to_owned(),
-            chain_id: BASE_SEPOLIA_CHAIN_ID,
-            asset_address,
-            token_name: BASE_SEPOLIA_USDC_NAME.to_owned(),
-            token_version: USDC_EIP712_VERSION.to_owned(),
-            pay_to,
-            deposit_cap,
-            payer_private_key,
-            max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
-            verify_before_settle: true,
-        })
-    }
-
-    /// Resolves defaults from a canonical VERQ `x402:eip155:<chainId>:USDC` rail identifier.
-    pub fn for_rail(
-        rail: &str,
-        facilitator_url: impl Into<String>,
-        pay_to: [u8; 20],
-        deposit_cap: u128,
-        payer_private_key: [u8; 32],
-    ) -> Result<Self, MarketError> {
-        match rail {
-            BASE_SEPOLIA_RAIL => {
-                Self::base_sepolia(facilitator_url, pay_to, deposit_cap, payer_private_key)
-            }
-            BASE_MAINNET_RAIL => {
-                let asset_address = parse_evm_address(BASE_MAINNET_USDC_ASSET)?;
-                Ok(Self {
-                    facilitator_url: facilitator_url.into(),
-                    bearer_token: None,
-                    rail: BASE_MAINNET_RAIL.to_owned(),
-                    network: BASE_MAINNET_NETWORK.to_owned(),
-                    chain_id: BASE_MAINNET_CHAIN_ID,
-                    asset_address,
-                    token_name: BASE_MAINNET_USDC_NAME.to_owned(),
-                    token_version: USDC_EIP712_VERSION.to_owned(),
-                    pay_to,
-                    deposit_cap,
-                    payer_private_key,
-                    max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
-                    verify_before_settle: true,
-                })
-            }
-            other => Err(MarketError::SettlementFailed(format!(
-                "unsupported x402 EVM rail '{other}' (expected '{BASE_SEPOLIA_RAIL}' or '{BASE_MAINNET_RAIL}')"
-            ))),
-        }
-    }
-}
+/// DST for deriving one deterministic, unpredictable 32-byte EIP-3009 nonce per `(payer_key, session_id)`.
+const DST_EIP3009_SESSION_NONCE: &[u8] = b"verq-x402-eip3009-session-nonce-v1";
 
 /// x402 v2 `ResourceInfo` descriptor embedded in `PaymentPayload`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -174,7 +73,7 @@ pub struct X402Extra {
     pub version: String,
 }
 
-/// x402 v2 `PaymentRequirements` object (used in both `paymentRequirements` and `paymentPayload.accepted`).
+/// x402 v2 `PaymentRequirements` object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct X402PaymentRequirements {
@@ -199,7 +98,7 @@ pub struct Eip3009Authorization {
     pub nonce: String,
 }
 
-/// EVM `exact` scheme inner payload (`signature` + `authorization`).
+/// EVM `exact` scheme inner payload carried as JSON bytes in `SliceAck.payment_voucher`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactEvmPayload {
@@ -252,56 +151,98 @@ pub struct X402SettleResponse {
     pub error_reason: Option<String>,
 }
 
-/// Live x402 v2 HTTP facilitator adapter implementing `verq_market::SettlementAdapter`.
-pub struct X402FacilitatorAdapter {
-    config: X402FacilitatorConfig,
+/// Buyer configuration for signing cumulative EIP-3009 vouchers attached to `SliceAck`.
+#[derive(Clone)]
+pub struct X402BuyerConfig {
+    pub rail: String,
+    pub network: String,
+    pub chain_id: u64,
+    pub asset_address: [u8; 20],
+    pub token_name: String,
+    pub token_version: String,
+    pub pay_to: [u8; 20],
+    pub deposit_cap: u128,
+    pub payer_private_key: [u8; 32],
+    pub max_timeout_seconds: u64,
+}
+
+impl fmt::Debug for X402BuyerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("X402BuyerConfig")
+            .field("rail", &self.rail)
+            .field("network", &self.network)
+            .field("chain_id", &self.chain_id)
+            .field("asset_address", &format_eip55_address(&self.asset_address))
+            .field("pay_to", &format_eip55_address(&self.pay_to))
+            .field("deposit_cap", &self.deposit_cap)
+            .field("max_timeout_seconds", &self.max_timeout_seconds)
+            .finish_non_exhaustive()
+    }
+}
+
+impl X402BuyerConfig {
+    pub fn base_sepolia(
+        pay_to: [u8; 20],
+        deposit_cap: u128,
+        payer_private_key: [u8; 32],
+    ) -> Result<Self, MarketError> {
+        Self::for_rail(BASE_SEPOLIA_RAIL, pay_to, deposit_cap, payer_private_key)
+    }
+
+    pub fn for_rail(
+        rail: &str,
+        pay_to: [u8; 20],
+        deposit_cap: u128,
+        payer_private_key: [u8; 32],
+    ) -> Result<Self, MarketError> {
+        let (network, chain_id, asset_str, token_name) = resolve_evm_rail(rail)?;
+        Ok(Self {
+            rail: rail.to_owned(),
+            network: network.to_owned(),
+            chain_id,
+            asset_address: parse_evm_address(asset_str)?,
+            token_name: token_name.to_owned(),
+            token_version: USDC_EIP712_VERSION.to_owned(),
+            pay_to,
+            deposit_cap,
+            payer_private_key,
+            max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
+        })
+    }
+}
+
+/// Buyer-side x402 adapter producing cumulative EIP-3009 `ExactEvmPayload` vouchers on `SliceAck`.
+pub struct X402BuyerVoucherAdapter {
+    config: X402BuyerConfig,
     signing_key: SigningKey,
     payer_address: [u8; 20],
     highest_voucher_units: u128,
     voucher_updates: u64,
-    settlement_tx_count: u64,
-    last_tx_hash: Option<[u8; 32]>,
 }
 
-impl fmt::Debug for X402FacilitatorAdapter {
+impl fmt::Debug for X402BuyerVoucherAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("X402FacilitatorAdapter")
+        f.debug_struct("X402BuyerVoucherAdapter")
             .field("config", &self.config)
             .field("payer_address", &format_eip55_address(&self.payer_address))
             .field("highest_voucher_units", &self.highest_voucher_units)
             .field("voucher_updates", &self.voucher_updates)
-            .field("settlement_tx_count", &self.settlement_tx_count)
-            .field(
-                "last_tx_hash",
-                &self.last_tx_hash.map(|h| format!("0x{}", hex::encode(h))),
-            )
             .finish()
     }
 }
 
-impl X402FacilitatorAdapter {
-    /// Initializes a live x402 v2 HTTP facilitator adapter from `config`.
-    pub fn new(config: X402FacilitatorConfig) -> Result<Self, MarketError> {
-        let url = config.facilitator_url.trim();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(MarketError::SettlementFailed(
-                "facilitator_url must start with http:// or https://".to_owned(),
-            ));
-        }
-
+impl X402BuyerVoucherAdapter {
+    pub fn new(config: X402BuyerConfig) -> Result<Self, MarketError> {
         let signing_key = SigningKey::from_slice(&config.payer_private_key).map_err(|_| {
             MarketError::CryptoFailed("invalid 32-byte secp256k1 payer private key")
         })?;
         let payer_address = evm_address_from_verifying_key(signing_key.verifying_key());
-
         Ok(Self {
             config,
             signing_key,
             payer_address,
             highest_voucher_units: 0,
             voucher_updates: 0,
-            settlement_tx_count: 0,
-            last_tx_hash: None,
         })
     }
 
@@ -320,19 +261,23 @@ impl X402FacilitatorAdapter {
         self.voucher_updates
     }
 
+    /// Derives the single per-session 32-byte EIP-3009 nonce (stable across crashes & `.verq.resume`).
     #[must_use]
-    pub const fn last_tx_hash(&self) -> Option<[u8; 32]> {
-        self.last_tx_hash
+    pub fn session_eip3009_nonce(&self, session_id: SessionId) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_keyed(&self.config.payer_private_key);
+        hasher.update(DST_EIP3009_SESSION_NONCE);
+        hasher.update(&session_id);
+        *hasher.finalize().as_bytes()
     }
 
-    /// Builds and EIP-712 signs a single x402 v2 `exact` EIP-3009 settlement envelope for `amount`.
-    pub fn build_signed_settle_request(
+    /// Signs an EIP-3009 `ExactEvmPayload` for `(session_id, amount)` at `now_unix_secs`.
+    pub fn sign_eip3009_payload(
         &self,
         session_id: SessionId,
         amount: u128,
         now_unix_secs: u64,
-        nonce: [u8; 32],
-    ) -> Result<X402SettleRequest, MarketError> {
+    ) -> Result<ExactEvmPayload, MarketError> {
+        let nonce = self.session_eip3009_nonce(session_id);
         let valid_after = now_unix_secs.saturating_sub(VALID_AFTER_SKEW_SECONDS);
         let valid_before = now_unix_secs.saturating_add(self.config.max_timeout_seconds);
 
@@ -355,60 +300,30 @@ impl X402FacilitatorAdapter {
         sig_bytes[..64].copy_from_slice(&sig.to_bytes());
         sig_bytes[64] = recid.to_byte() + 27;
 
-        let requirements = X402PaymentRequirements {
-            scheme: "exact".to_owned(),
-            network: self.config.network.clone(),
-            amount: amount.to_string(),
-            asset: format_eip55_address(&self.config.asset_address),
-            pay_to: format_eip55_address(&self.config.pay_to),
-            max_timeout_seconds: self.config.max_timeout_seconds,
-            extra: X402Extra {
-                name: self.config.token_name.clone(),
-                version: self.config.token_version.clone(),
+        Ok(ExactEvmPayload {
+            signature: format!("0x{}", hex::encode(sig_bytes)),
+            authorization: Eip3009Authorization {
+                from: format_eip55_address(&self.payer_address),
+                to: format_eip55_address(&self.config.pay_to),
+                value: amount.to_string(),
+                valid_after: valid_after.to_string(),
+                valid_before: valid_before.to_string(),
+                nonce: format!("0x{}", hex::encode(nonce)),
             },
-        };
-
-        let authorization = Eip3009Authorization {
-            from: format_eip55_address(&self.payer_address),
-            to: format_eip55_address(&self.config.pay_to),
-            value: amount.to_string(),
-            valid_after: valid_after.to_string(),
-            valid_before: valid_before.to_string(),
-            nonce: format!("0x{}", hex::encode(nonce)),
-        };
-
-        let payment_payload = X402PaymentPayload {
-            x402_version: 2,
-            resource: X402ResourceInfo {
-                url: format!("verq://{}/{}", self.config.rail, hex::encode(session_id)),
-                description: "VERQ verified 16 KiB bulk transfer net settlement".to_owned(),
-                mime_type: "application/octet-stream".to_owned(),
-            },
-            accepted: requirements.clone(),
-            payload: ExactEvmPayload {
-                signature: format!("0x{}", hex::encode(sig_bytes)),
-                authorization,
-            },
-        };
-
-        Ok(X402SettleRequest {
-            x402_version: 2,
-            payment_payload,
-            payment_requirements: requirements,
         })
     }
 }
 
-impl SettlementAdapter for X402FacilitatorAdapter {
+impl SettlementAdapter for X402BuyerVoucherAdapter {
     fn rail_id(&self) -> &str {
         &self.config.rail
     }
 
     fn authorize_voucher(
         &mut self,
-        _session_id: SessionId,
+        session_id: SessionId,
         cumulative_units: u128,
-    ) -> Result<(), MarketError> {
+    ) -> Result<Option<Vec<u8>>, MarketError> {
         if cumulative_units > self.config.deposit_cap {
             return Err(MarketError::DepositCapExceeded {
                 cumulative_units,
@@ -422,24 +337,9 @@ impl SettlementAdapter for X402FacilitatorAdapter {
         }
         self.highest_voucher_units = cumulative_units;
         self.voucher_updates += 1;
-        Ok(())
-    }
 
-    fn settle_session(
-        &mut self,
-        session_id: SessionId,
-        final_units: u128,
-    ) -> Result<SettlementRef, MarketError> {
-        if final_units > self.config.deposit_cap {
-            return Err(MarketError::DepositCapExceeded {
-                cumulative_units: final_units,
-                deposit_cap: self.config.deposit_cap,
-            });
-        }
-        if final_units == 0 {
-            return Err(MarketError::SettlementFailed(
-                "EIP-3009 on-chain USDC settlement requires final_units > 0".to_owned(),
-            ));
+        if cumulative_units == 0 {
+            return Ok(None);
         }
 
         let now_secs = SystemTime::now()
@@ -448,19 +348,359 @@ impl SettlementAdapter for X402FacilitatorAdapter {
                 MarketError::SettlementFailed("system clock before UNIX_EPOCH".to_owned())
             })?
             .as_secs();
-        let mut nonce = [0u8; 32];
-        getrandom::getrandom(&mut nonce)
-            .map_err(|e| MarketError::SettlementFailed(format!("OS RNG error: {e}")))?;
+        let payload = self.sign_eip3009_payload(session_id, cumulative_units, now_secs)?;
+        let bytes = serde_json::to_vec(&payload).map_err(|e| {
+            MarketError::SettlementFailed(format!("failed serializing ExactEvmPayload: {e}"))
+        })?;
+        Ok(Some(bytes))
+    }
+
+    fn settle_session(
+        &mut self,
+        _session_id: SessionId,
+        _final_units: u128,
+    ) -> Result<SettlementRef, MarketError> {
+        Err(MarketError::SettlementFailed(
+            "x402 v2 settlement is host-executed via X402HostVerifier".to_owned(),
+        ))
+    }
+
+    fn settlement_tx_count(&self) -> u64 {
+        0
+    }
+}
+
+/// Host-side configuration for verifying incoming EIP-3009 `SliceAck` vouchers and settling
+/// via an x402 v2 HTTP facilitator (`POST /verify` + `POST /settle`).
+#[derive(Clone)]
+pub struct X402HostConfig {
+    pub facilitator_url: String,
+    pub bearer_token: Option<String>,
+    pub rail: String,
+    pub network: String,
+    pub chain_id: u64,
+    pub asset_address: [u8; 20],
+    pub token_name: String,
+    pub token_version: String,
+    pub pay_to: [u8; 20],
+    pub max_timeout_seconds: u64,
+    /// When `true`, submits `POST /verify` on the very first voucher of a session to check
+    /// payer on-chain balance before releasing the initial credit window.
+    pub verify_on_first_voucher: bool,
+    /// When `true`, runs `POST /verify` immediately before `POST /settle`.
+    pub verify_before_settle: bool,
+}
+
+impl fmt::Debug for X402HostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("X402HostConfig")
+            .field("facilitator_url", &self.facilitator_url)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("rail", &self.rail)
+            .field("network", &self.network)
+            .field("chain_id", &self.chain_id)
+            .field("asset_address", &format_eip55_address(&self.asset_address))
+            .field("pay_to", &format_eip55_address(&self.pay_to))
+            .field("verify_on_first_voucher", &self.verify_on_first_voucher)
+            .field("verify_before_settle", &self.verify_before_settle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl X402HostConfig {
+    pub fn base_sepolia(
+        facilitator_url: impl Into<String>,
+        pay_to: [u8; 20],
+    ) -> Result<Self, MarketError> {
+        Self::for_rail(BASE_SEPOLIA_RAIL, facilitator_url, pay_to)
+    }
+
+    pub fn for_rail(
+        rail: &str,
+        facilitator_url: impl Into<String>,
+        pay_to: [u8; 20],
+    ) -> Result<Self, MarketError> {
+        let (network, chain_id, asset_str, token_name) = resolve_evm_rail(rail)?;
+        Ok(Self {
+            facilitator_url: facilitator_url.into(),
+            bearer_token: None,
+            rail: rail.to_owned(),
+            network: network.to_owned(),
+            chain_id,
+            asset_address: parse_evm_address(asset_str)?,
+            token_name: token_name.to_owned(),
+            token_version: USDC_EIP712_VERSION.to_owned(),
+            pay_to,
+            max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS,
+            verify_on_first_voucher: false,
+            verify_before_settle: true,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredX402Voucher {
+    payer: [u8; 20],
+    nonce: [u8; 32],
+    amount: u128,
+    payload: ExactEvmPayload,
+    remote_verified: bool,
+}
+
+/// Host-side x402 v2 voucher verifier and HTTP facilitator settler implementing `HostVoucherVerifier`.
+#[derive(Debug)]
+pub struct X402HostVerifier {
+    config: X402HostConfig,
+    latest_vouchers: HashMap<SessionId, StoredX402Voucher>,
+    settlement_tx_count: u64,
+    last_tx_hash: Option<[u8; 32]>,
+}
+
+impl X402HostVerifier {
+    pub fn new(config: X402HostConfig) -> Result<Self, MarketError> {
+        let url = config.facilitator_url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(MarketError::SettlementFailed(
+                "facilitator_url must start with http:// or https://".to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            latest_vouchers: HashMap::new(),
+            settlement_tx_count: 0,
+            last_tx_hash: None,
+        })
+    }
+
+    #[must_use]
+    pub const fn last_tx_hash(&self) -> Option<[u8; 32]> {
+        self.last_tx_hash
+    }
+
+    fn build_settle_request(
+        &self,
+        session_id: SessionId,
+        amount: u128,
+        payload: ExactEvmPayload,
+    ) -> X402SettleRequest {
+        let requirements = X402PaymentRequirements {
+            scheme: "exact".to_owned(),
+            network: self.config.network.clone(),
+            amount: amount.to_string(),
+            asset: format_eip55_address(&self.config.asset_address),
+            pay_to: format_eip55_address(&self.config.pay_to),
+            max_timeout_seconds: self.config.max_timeout_seconds,
+            extra: X402Extra {
+                name: self.config.token_name.clone(),
+                version: self.config.token_version.clone(),
+            },
+        };
+        let payment_payload = X402PaymentPayload {
+            x402_version: 2,
+            resource: X402ResourceInfo {
+                url: format!("verq://{}/{}", self.config.rail, hex::encode(session_id)),
+                description: "VERQ verified 16 KiB bulk transfer net settlement".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+            },
+            accepted: requirements.clone(),
+            payload,
+        };
+        X402SettleRequest {
+            x402_version: 2,
+            payment_payload,
+            payment_requirements: requirements,
+        }
+    }
+}
+
+impl HostVoucherVerifier for X402HostVerifier {
+    fn verify_voucher(
+        &mut self,
+        session_id: SessionId,
+        rail: &str,
+        pay_to: &[u8],
+        required_units: u128,
+        voucher: Option<&[u8]>,
+    ) -> Result<(), MarketError> {
+        if rail != self.config.rail {
+            return Err(MarketError::PaymentVoucherInvalid(format!(
+                "rail mismatch: expected '{}', got '{rail}'",
+                self.config.rail
+            )));
+        }
+        if pay_to != self.config.pay_to {
+            return Err(MarketError::PaymentVoucherInvalid(
+                "pay_to does not match host configured EVM beneficiary".to_owned(),
+            ));
+        }
+        if required_units == 0 {
+            return if voucher.is_none() {
+                Ok(())
+            } else {
+                Err(MarketError::PaymentVoucherInvalid(
+                    "zero-unit ack must omit payment_voucher".to_owned(),
+                ))
+            };
+        }
+
+        let raw = voucher.ok_or_else(|| {
+            MarketError::PaymentVoucherInvalid(
+                "paid SliceAck missing mandatory EIP-3009 payment_voucher".to_owned(),
+            )
+        })?;
+        let payload: ExactEvmPayload = serde_json::from_slice(raw).map_err(|e| {
+            MarketError::PaymentVoucherInvalid(format!("invalid ExactEvmPayload JSON: {e}"))
+        })?;
+
+        let auth = &payload.authorization;
+        let from = parse_evm_address(&auth.from).map_err(|_| {
+            MarketError::PaymentVoucherInvalid("invalid authorization.from".to_owned())
+        })?;
+        let to = parse_evm_address(&auth.to).map_err(|_| {
+            MarketError::PaymentVoucherInvalid("invalid authorization.to".to_owned())
+        })?;
+        if to != self.config.pay_to {
+            return Err(MarketError::PaymentVoucherInvalid(
+                "authorization.to does not pay host beneficiary".to_owned(),
+            ));
+        }
+
+        let value = auth.value.parse::<u128>().map_err(|_| {
+            MarketError::PaymentVoucherInvalid("invalid authorization.value".to_owned())
+        })?;
+        if value < required_units {
+            return Err(MarketError::PaymentVoucherInvalid(format!(
+                "EIP-3009 voucher value ({value}) < required billable units ({required_units})"
+            )));
+        }
+
+        let valid_after = auth.valid_after.parse::<u64>().map_err(|_| {
+            MarketError::PaymentVoucherInvalid("invalid authorization.validAfter".to_owned())
+        })?;
+        let valid_before = auth.valid_before.parse::<u64>().map_err(|_| {
+            MarketError::PaymentVoucherInvalid("invalid authorization.validBefore".to_owned())
+        })?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| {
+                MarketError::SettlementFailed("system clock before UNIX_EPOCH".to_owned())
+            })?
+            .as_secs();
+        if now_secs < valid_after || now_secs >= valid_before {
+            return Err(MarketError::PaymentVoucherInvalid(
+                "EIP-3009 voucher outside validAfter..validBefore window".to_owned(),
+            ));
+        }
+
+        let nonce = parse_tx_hash(&auth.nonce).map_err(|_| {
+            MarketError::PaymentVoucherInvalid("authorization.nonce must be 32 bytes".to_owned())
+        })?;
+
+        let already_remote_verified = if let Some(prev) = self.latest_vouchers.get(&session_id) {
+            if prev.payer != from {
+                return Err(MarketError::PaymentVoucherInvalid(
+                    "EIP-3009 payer address changed mid-session".to_owned(),
+                ));
+            }
+            if prev.nonce != nonce {
+                return Err(MarketError::PaymentVoucherInvalid(
+                    "EIP-3009 session nonce changed mid-session (single-nonce replacement required)"
+                        .to_owned(),
+                ));
+            }
+            if value < prev.amount {
+                return Err(MarketError::PaymentVoucherInvalid(
+                    "EIP-3009 voucher value regressed below previous verified voucher".to_owned(),
+                ));
+            }
+            prev.remote_verified
+        } else {
+            false
+        };
+
+        let digest = compute_eip3009_signing_digest(
+            &self.config.token_name,
+            &self.config.token_version,
+            self.config.chain_id,
+            &self.config.asset_address,
+            &from,
+            &to,
+            value,
+            valid_after,
+            valid_before,
+            &nonce,
+        );
+        let recovered = recover_eip3009_signer(&digest, &payload.signature).map_err(|e| {
+            MarketError::PaymentVoucherInvalid(format!("EIP-3009 signature recovery failed: {e}"))
+        })?;
+        if recovered != from {
+            return Err(MarketError::PaymentVoucherInvalid(
+                "EIP-3009 recovered signer does not match authorization.from".to_owned(),
+            ));
+        }
+
+        let mut remote_verified = already_remote_verified;
+        if self.config.verify_on_first_voucher && !already_remote_verified {
+            let verify_req = self.build_settle_request(session_id, value, payload.clone());
+            let base_url = self.config.facilitator_url.trim_end_matches('/').to_owned();
+            let bearer = self.config.bearer_token.clone();
+            std::thread::spawn(move || {
+                execute_facilitator_verify_only(&base_url, bearer.as_deref(), &verify_req)
+            })
+            .join()
+            .map_err(|_| {
+                MarketError::PaymentVoucherInvalid("x402 /verify helper thread panicked".to_owned())
+            })??;
+            remote_verified = true;
+        }
+
+        self.latest_vouchers.insert(
+            session_id,
+            StoredX402Voucher {
+                payer: from,
+                nonce,
+                amount: value,
+                payload,
+                remote_verified,
+            },
+        );
+        Ok(())
+    }
+
+    fn verified_units(&self, session_id: &SessionId) -> u128 {
+        self.latest_vouchers.get(session_id).map_or(0, |v| v.amount)
+    }
+
+    fn settle_session(
+        &mut self,
+        session_id: SessionId,
+        rail: &str,
+        pay_to: &[u8],
+    ) -> Result<SettlementRef, MarketError> {
+        if rail != self.config.rail || pay_to != self.config.pay_to {
+            return Err(MarketError::SettlementFailed(
+                "settle_session rail or pay_to mismatch".to_owned(),
+            ));
+        }
+        let stored = self.latest_vouchers.get(&session_id).ok_or_else(|| {
+            MarketError::SettlementFailed(
+                "no verified EIP-3009 voucher stored for session_id".to_owned(),
+            )
+        })?;
+        if stored.amount == 0 {
+            return Err(MarketError::SettlementFailed(
+                "EIP-3009 on-chain USDC settlement requires amount > 0".to_owned(),
+            ));
+        }
 
         let settle_req =
-            self.build_signed_settle_request(session_id, final_units, now_secs, nonce)?;
+            self.build_settle_request(session_id, stored.amount, stored.payload.clone());
         let base_url = self.config.facilitator_url.trim_end_matches('/').to_owned();
         let bearer = self.config.bearer_token.clone();
         let verify_first = self.config.verify_before_settle;
         let expected_network = self.config.network.clone();
+        let settled_amount = stored.amount;
 
-        // Execute blocking HTTP calls on a clean OS thread so calling from inside `tokio::main`
-        // or single-threaded `#[tokio::test]` never triggers reqwest's runtime-drop panic.
         let settle_resp = std::thread::spawn(move || {
             execute_facilitator_http(&base_url, bearer.as_deref(), verify_first, &settle_req)
         })
@@ -503,13 +743,76 @@ impl SettlementAdapter for X402FacilitatorAdapter {
         Ok(SettlementRef {
             rail: self.config.rail.clone(),
             reference: tx_hash.to_vec(),
-            amount: final_units,
+            amount: settled_amount,
         })
     }
 
     fn settlement_tx_count(&self) -> u64 {
         self.settlement_tx_count
     }
+}
+
+fn resolve_evm_rail(
+    rail: &str,
+) -> Result<(&'static str, u64, &'static str, &'static str), MarketError> {
+    match rail {
+        BASE_SEPOLIA_RAIL => Ok((
+            BASE_SEPOLIA_NETWORK,
+            BASE_SEPOLIA_CHAIN_ID,
+            BASE_SEPOLIA_USDC_ASSET,
+            BASE_SEPOLIA_USDC_NAME,
+        )),
+        BASE_MAINNET_RAIL => Ok((
+            BASE_MAINNET_NETWORK,
+            BASE_MAINNET_CHAIN_ID,
+            BASE_MAINNET_USDC_ASSET,
+            BASE_MAINNET_USDC_NAME,
+        )),
+        other => Err(MarketError::SettlementFailed(format!(
+            "unsupported x402 EVM rail '{other}' (expected '{BASE_SEPOLIA_RAIL}' or '{BASE_MAINNET_RAIL}')"
+        ))),
+    }
+}
+
+fn execute_facilitator_verify_only(
+    base_url: &str,
+    bearer_token: Option<&str>,
+    payload: &X402SettleRequest,
+) -> Result<(), MarketError> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECONDS))
+        .build()
+        .map_err(|e| MarketError::PaymentVoucherInvalid(format!("HTTP client init failed: {e}")))?;
+
+    let verify_url = format!("{base_url}/verify");
+    let mut req = client.post(&verify_url).json(payload);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().map_err(|e| {
+        MarketError::PaymentVoucherInvalid(format!("POST {verify_url} transport error: {e}"))
+    })?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| {
+        MarketError::PaymentVoucherInvalid(format!("failed reading /verify body: {e}"))
+    })?;
+    if !status.is_success() {
+        return Err(MarketError::PaymentVoucherInvalid(format!(
+            "POST {verify_url} returned HTTP {status}: {body}"
+        )));
+    }
+    let parsed: X402VerifyResponse = serde_json::from_str(&body).map_err(|e| {
+        MarketError::PaymentVoucherInvalid(format!("invalid /verify JSON ({e}): {body}"))
+    })?;
+    if !parsed.is_valid {
+        return Err(MarketError::PaymentVoucherInvalid(format!(
+            "facilitator /verify returned isValid=false: {}",
+            parsed
+                .invalid_reason
+                .unwrap_or_else(|| "unspecified".to_owned())
+        )));
+    }
+    Ok(())
 }
 
 fn execute_facilitator_http(
@@ -524,34 +827,8 @@ fn execute_facilitator_http(
         .map_err(|e| MarketError::SettlementFailed(format!("HTTP client init failed: {e}")))?;
 
     if verify_first {
-        let verify_url = format!("{base_url}/verify");
-        let mut req = client.post(&verify_url).json(payload);
-        if let Some(tok) = bearer_token {
-            req = req.bearer_auth(tok);
-        }
-        let resp = req.send().map_err(|e| {
-            MarketError::SettlementFailed(format!("POST {verify_url} transport error: {e}"))
-        })?;
-        let status = resp.status();
-        let body = resp.text().map_err(|e| {
-            MarketError::SettlementFailed(format!("failed reading /verify body: {e}"))
-        })?;
-        if !status.is_success() {
-            return Err(MarketError::SettlementFailed(format!(
-                "POST {verify_url} returned HTTP {status}: {body}"
-            )));
-        }
-        let parsed: X402VerifyResponse = serde_json::from_str(&body).map_err(|e| {
-            MarketError::SettlementFailed(format!("invalid /verify JSON response ({e}): {body}"))
-        })?;
-        if !parsed.is_valid {
-            return Err(MarketError::SettlementFailed(format!(
-                "facilitator /verify returned isValid=false: {}",
-                parsed
-                    .invalid_reason
-                    .unwrap_or_else(|| "unspecified".to_owned())
-            )));
-        }
+        execute_facilitator_verify_only(base_url, bearer_token, payload)
+            .map_err(|e| MarketError::SettlementFailed(e.to_string()))?;
     }
 
     let settle_url = format!("{base_url}/settle");
@@ -736,47 +1013,40 @@ mod tests {
     }
 
     #[test]
-    fn eip3009_signature_recovers_exact_payer_address() {
+    fn buyer_eip3009_voucher_verifies_on_host_and_rejects_underpayment() {
         let pay_to =
             parse_evm_address("0x209693Bc6afc0C5328bA36FaF03C514EF312287C").expect("payTo");
-        let cfg = X402FacilitatorConfig::base_sepolia(
-            DEFAULT_FACILITATOR_URL,
-            pay_to,
-            1_000_000,
-            [0x42; 32],
+        let mut buyer = X402BuyerVoucherAdapter::new(
+            X402BuyerConfig::base_sepolia(pay_to, 10_000, [0x42; 32]).expect("buyer cfg"),
         )
-        .expect("config");
-        let adapter = X402FacilitatorAdapter::new(cfg).expect("adapter");
+        .expect("buyer adapter");
+        let mut host = X402HostVerifier::new(
+            X402HostConfig::base_sepolia(DEFAULT_FACILITATOR_URL, pay_to).expect("host cfg"),
+        )
+        .expect("host verifier");
 
-        let nonce = [0x99; 32];
-        let req = adapter
-            .build_signed_settle_request([0xAA; 16], 3_250, 1_766_400_000, nonce)
-            .expect("sign");
+        let sid = [0xAA; 16];
+        let v1 = buyer
+            .authorize_voucher(sid, 1_600)
+            .expect("v1")
+            .expect("voucher bytes");
+        host.verify_voucher(sid, BASE_SEPOLIA_RAIL, &pay_to, 1_600, Some(&v1))
+            .expect("host verifies v1");
+        assert_eq!(host.verified_units(&sid), 1_600);
 
-        assert_eq!(req.x402_version, 2);
-        assert_eq!(req.payment_payload.x402_version, 2);
-        assert_eq!(req.payment_payload.accepted, req.payment_requirements);
-        assert_eq!(req.payment_requirements.network, BASE_SEPOLIA_NETWORK);
-        assert_eq!(req.payment_requirements.asset, BASE_SEPOLIA_USDC_ASSET);
-        assert_eq!(req.payment_requirements.extra.name, BASE_SEPOLIA_USDC_NAME);
-        assert_eq!(req.payment_requirements.extra.version, USDC_EIP712_VERSION);
+        // Underpaying voucher for 3,200 required units MUST fail closed.
+        assert!(matches!(
+            host.verify_voucher(sid, BASE_SEPOLIA_RAIL, &pay_to, 3_200, Some(&v1)),
+            Err(MarketError::PaymentVoucherInvalid(_))
+        ));
 
-        let auth = &req.payment_payload.payload.authorization;
-        let digest = compute_eip3009_signing_digest(
-            BASE_SEPOLIA_USDC_NAME,
-            USDC_EIP712_VERSION,
-            BASE_SEPOLIA_CHAIN_ID,
-            &parse_evm_address(BASE_SEPOLIA_USDC_ASSET).expect("asset"),
-            &parse_evm_address(&auth.from).expect("from"),
-            &parse_evm_address(&auth.to).expect("to"),
-            auth.value.parse::<u128>().expect("value"),
-            auth.valid_after.parse::<u64>().expect("validAfter"),
-            auth.valid_before.parse::<u64>().expect("validBefore"),
-            &nonce,
-        );
-
-        let recovered = recover_eip3009_signer(&digest, &req.payment_payload.payload.signature)
-            .expect("recover signer");
-        assert_eq!(recovered, adapter.payer_address());
+        // Higher cumulative voucher with same deterministic session nonce replaces v1 cleanly.
+        let v2 = buyer
+            .authorize_voucher(sid, 3_200)
+            .expect("v2")
+            .expect("voucher bytes");
+        host.verify_voucher(sid, BASE_SEPOLIA_RAIL, &pay_to, 3_200, Some(&v2))
+            .expect("host verifies v2");
+        assert_eq!(host.verified_units(&sid), 3_200);
     }
 }

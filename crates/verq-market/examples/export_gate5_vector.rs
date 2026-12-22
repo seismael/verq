@@ -1,4 +1,5 @@
-//! Generates canonical Gate 5 Golden Test Vectors:
+//! Generates canonical Gate 5 Golden Test Vectors (with signed `QuoteBody.total_bytes` key `10`
+//! and host-validated countersignatures):
 //! - `vectors/gate5_bundle.cbor` (v0.1 standard USDC per-slice pricing)
 //! - `vectors/gate5_tag2_bundle.cbor` (v0.1 CBOR Tag 2 `u128 > u64::MAX` bignum parity)
 //! - `vectors/gate5_v02_subcent_bundle.cbor` (v0.2 `$0.02/GiB` = 20,000 units / 65,536 slices)
@@ -9,9 +10,9 @@ use std::path::Path;
 
 use verq_core::{SLICE_QUANTUM_BYTES, compute_scaled_cumulative_units};
 use verq_market::{
-    BaoContent, BuyerSession, CreditWindowParams, Ed25519Identity, HostSession, QuoteBody,
-    RailOffer, SessionVoucherAdapter, SettlementAdapter, SlaCommitment, ValidityWindow,
-    VerificationBundle,
+    BaoContent, BuyerSession, CreditWindowParams, Ed25519Identity, HostSession,
+    HostVoucherVerifier, QuoteBody, RailOffer, SessionVoucherAdapter, SignedVoucherHostVerifier,
+    SlaCommitment, ValidityWindow, VerificationBundle,
     types::{MARKET_SCHEMA_VERSION_V1, MARKET_SCHEMA_VERSION_V2},
     verify_receipt_offline,
 };
@@ -24,10 +25,12 @@ fn emit_vector(
     rate_unit_slices: u64,
     host_seed: [u8; 32],
     buyer_seed: [u8; 32],
+    voucher_seed: [u8; 32],
     quote_id: [u8; 16],
     session_id: [u8; 16],
 ) -> Result<(), Box<dyn Error>> {
     const RAIL: &str = "x402:eip155:8453:USDC";
+    let pay_to = vec![0xCA, 0xFE, 0xBA, 0xBE];
 
     let host_id = Ed25519Identity::from_seed(host_seed);
     let buyer_id = Ed25519Identity::from_seed(buyer_seed);
@@ -53,7 +56,7 @@ fn emit_vector(
         offers: vec![RailOffer::scaled(
             RAIL,
             ask_rate,
-            vec![0xCA, 0xFE, 0xBA, 0xBE],
+            pay_to.clone(),
             rate_unit_slices,
         )?],
         credit_window: CreditWindowParams {
@@ -69,13 +72,13 @@ fn emit_vector(
             not_after_ms: 1_766_999_999_999,
         },
         host_key_id: host_id.key_id(),
+        total_bytes: content.total_bytes(),
     })?;
 
     let exporter = [0x9A; 32];
-    let mut host = HostSession::new(quote.clone(), content.clone(), RAIL, exporter)?;
+    let mut host = HostSession::new(quote.clone(), content, RAIL, exporter)?;
     let mut buyer = BuyerSession::new(
         quote.clone(),
-        content.total_bytes(),
         RAIL,
         session_id,
         [0xE2; 16],
@@ -83,18 +86,20 @@ fn emit_vector(
         exporter,
     )?;
     let deposit_cap = compute_scaled_cumulative_units(total_slices, ask_rate, rate_unit_slices);
-    let mut adapter = SessionVoucherAdapter::new(RAIL, deposit_cap);
+    let mut adapter = SessionVoucherAdapter::new(RAIL, pay_to, deposit_cap, voucher_seed);
+    let mut verifier = SignedVoucherHostVerifier::new();
 
-    while let Some(req) = buyer.next_range_request(total_slices) {
-        let batch = host.accept_range_request(&req)?;
+    while let Some(req) = buyer.next_range_request() {
+        let batch = host.accept_range_request(&req, &buyer_id.public_key_bytes())?;
         let ack = buyer.ingest_batch(&batch, &mut adapter)?;
-        host.accept_slice_ack(&ack)?;
+        host.accept_slice_ack(&ack, &mut verifier)?;
     }
 
-    let mut receipt = buyer.finalize_receipt(&buyer_id, &mut adapter)?;
-    host_id.countersign_receipt_as_host(&mut receipt)?;
+    let settled = host.settle_session(&mut verifier)?;
+    let mut receipt = buyer.build_signed_receipt(&buyer_id, settled)?;
+    host.validate_and_countersign_receipt(&host_id, &mut receipt)?;
 
-    assert_eq!(adapter.settlement_tx_count(), 1);
+    assert_eq!(verifier.settlement_tx_count(), 1);
     verify_receipt_offline(
         &quote,
         &receipt,
@@ -112,15 +117,16 @@ fn emit_vector(
 
     fs::write(out_path, bundle.encode_canonical()?)?;
     println!(
-        "Wrote {} (v{}, {} verified bytes, {} slices, rate={}/{}, amount={}, {} net tx)",
+        "Wrote {} (v{}, total_bytes={}, {} verified bytes, {} slices, rate={}/{}, amount={}, {} net tx)",
         out_path.display(),
         version,
+        quote.body.total_bytes,
         receipt.body.verified_bytes,
         receipt.body.verified_slices,
         ask_rate,
         rate_unit_slices,
         receipt.body.settlement_ref.amount,
-        adapter.settlement_tx_count()
+        verifier.settlement_tx_count()
     );
     Ok(())
 }
@@ -137,6 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         1,
         [0x21; 32],
         [0x22; 32],
+        [0x31; 32],
         [0xA5; 16],
         [0xE1; 16],
     )?;
@@ -149,6 +156,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         1,
         [0x23; 32],
         [0x24; 32],
+        [0x32; 32],
         [0xA6; 16],
         [0xE3; 16],
     )?;
@@ -161,6 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         65_536,
         [0x25; 32],
         [0x26; 32],
+        [0x33; 32],
         [0xA7; 16],
         [0xE4; 16],
     )?;

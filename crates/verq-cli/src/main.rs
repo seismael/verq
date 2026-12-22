@@ -1,5 +1,6 @@
-//! Standalone `verq` CLI binary (`verq host`, `verq fetch`, `verq verify`) supporting both
-//! v0.1 per-slice and v0.2 scaled sub-cent/GB pricing (`--rate-unit-slices` / `--usd-per-gib`).
+//! Standalone `verq` CLI binary (`verq host`, `verq fetch`, `verq verify`) supporting
+//! host-side x402 v2 EIP-3009 facilitator verification & settlement (`verq host --facilitator-url`)
+//! and buyer-side EIP-3009 cumulative voucher signing (`verq fetch --evm-key`).
 
 #![forbid(unsafe_code)]
 
@@ -18,12 +19,13 @@ use verq_core::{
     compute_scaled_cumulative_units,
 };
 use verq_market::{
-    CreditWindowParams, FreeRailAdapter, Quote, Receipt, SettlementAdapter, ValidityWindow,
-    VerificationBundle, verify_receipt_offline,
+    CreditWindowParams, FreeRailAdapter, HostVoucherVerifier, Quote, Receipt, SettlementAdapter,
+    ValidityWindow, VerificationBundle, verify_receipt_offline,
 };
 use verq_node::{
     BASE_MAINNET_RAIL, BASE_SEPOLIA_RAIL, BaoBlob, FaultMode, FetchToFileRequest, HostConfig,
-    IrohBuyer, IrohHost, TestnetSettlementHook, X402FacilitatorAdapter, X402FacilitatorConfig,
+    IrohBuyer, IrohHost, TestnetSettlementHook, X402BuyerConfig, X402BuyerVoucherAdapter,
+    X402HostConfig, X402HostVerifier,
 };
 
 use crate::keys::{load_or_create_identity, random_bytes};
@@ -78,6 +80,24 @@ enum Commands {
         #[arg(long, default_value = "")]
         pay_to: String,
 
+        /// Live x402 v2 facilitator base URL (e.g. https://x402.org/facilitator).
+        /// Falls back to `VERQ_X402_FACILITATOR_URL` env var.
+        #[arg(long)]
+        facilitator_url: Option<String>,
+
+        /// Optional Bearer token for authenticated facilitators (e.g. CDP).
+        /// Falls back to `VERQ_X402_AUTH_TOKEN` env var.
+        #[arg(long)]
+        facilitator_auth: Option<String>,
+
+        /// Verify buyer's on-chain balance via `POST /verify` on the first window's voucher.
+        #[arg(long, default_value_t = false)]
+        verify_first_voucher: bool,
+
+        /// Skip pre-flight `POST /verify` immediately prior to `POST /settle`.
+        #[arg(long, default_value_t = false)]
+        skip_verify: bool,
+
         /// Initial host AIMD credit window in bytes (default 256 KiB).
         #[arg(long, default_value_t = DEFAULT_INITIAL_CREDIT_WINDOW_BYTES)]
         initial_window: u32,
@@ -117,24 +137,10 @@ enum Commands {
         #[arg(long)]
         deposit_cap: Option<u128>,
 
-        /// Live x402 v2 facilitator base URL (e.g. https://x402.org/facilitator).
-        /// Falls back to `VERQ_X402_FACILITATOR_URL` env var.
-        #[arg(long)]
-        facilitator_url: Option<String>,
-
         /// Buyer 32-byte secp256k1 EVM private key (hex string or path to hex file) for live x402.
         /// Falls back to `VERQ_EVM_PRIVATE_KEY` env var.
         #[arg(long)]
         evm_key: Option<String>,
-
-        /// Optional Bearer token for authenticated facilitators (e.g. CDP).
-        /// Falls back to `VERQ_X402_AUTH_TOKEN` env var.
-        #[arg(long)]
-        facilitator_auth: Option<String>,
-
-        /// Skip pre-flight `POST /verify` and call `POST /settle` directly.
-        #[arg(long, default_value_t = false)]
-        skip_verify: bool,
 
         /// Path to write the canonical CBOR VerificationBundle (defaults to `<out>.verq.receipt.cbor`).
         #[arg(long)]
@@ -177,6 +183,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             rate_unit_slices,
             usd_per_gib,
             pay_to,
+            facilitator_url,
+            facilitator_auth,
+            verify_first_voucher,
+            skip_verify,
             initial_window,
             max_window,
             quote_ttl_secs,
@@ -192,6 +202,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 rate_unit_slices,
                 usd_per_gib,
                 pay_to,
+                facilitator_url,
+                facilitator_auth,
+                verify_first_voucher,
+                skip_verify,
                 initial_window,
                 max_window,
                 quote_ttl_secs,
@@ -205,10 +219,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             out,
             rail,
             deposit_cap,
-            facilitator_url,
             evm_key,
-            facilitator_auth,
-            skip_verify,
             receipt_out,
             key,
             max_reconnects,
@@ -219,10 +230,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 out,
                 rail,
                 deposit_cap,
-                facilitator_url,
                 evm_key,
-                facilitator_auth,
-                skip_verify,
                 receipt_out,
                 key,
                 max_reconnects,
@@ -244,6 +252,10 @@ async fn cmd_host(
     rate_unit_slices: u64,
     usd_per_gib: Option<f64>,
     pay_to: String,
+    facilitator_url_arg: Option<String>,
+    facilitator_auth_arg: Option<String>,
+    verify_first_voucher: bool,
+    skip_verify: bool,
     initial_window: u32,
     max_window: u32,
     quote_ttl_secs: u64,
@@ -268,9 +280,27 @@ async fn cmd_host(
         .into());
     }
 
+    let facilitator_url =
+        facilitator_url_arg.or_else(|| non_empty_env("VERQ_X402_FACILITATOR_URL"));
+    let bearer_token = facilitator_auth_arg.or_else(|| non_empty_env("VERQ_X402_AUTH_TOKEN"));
+
+    let verifier: Option<Box<dyn HostVoucherVerifier>> = if let Some(ref url) = facilitator_url {
+        let pay_to_20: [u8; 20] = pay_to_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "live x402 facilitator requires a 20-byte EVM --pay-to address")?;
+        let mut cfg = X402HostConfig::for_rail(&rail, url.clone(), pay_to_20)?;
+        cfg.bearer_token = bearer_token;
+        cfg.verify_on_first_voucher = verify_first_voucher;
+        cfg.verify_before_settle = !skip_verify;
+        Some(Box::new(X402HostVerifier::new(cfg)?))
+    } else {
+        None
+    };
+
     let now_ms = unix_now_ms()?;
     let validity = ValidityWindow {
-        not_before_ms: now_ms,
+        not_before_ms: now_ms.saturating_sub(60_000),
         not_after_ms: now_ms.saturating_add(quote_ttl_secs.saturating_mul(1000)),
     };
 
@@ -299,6 +329,7 @@ async fn cmd_host(
         bind_addr: Some(bind),
         use_relays: relay,
         fault: FaultMode::None,
+        verifier,
     })
     .await?;
 
@@ -343,6 +374,9 @@ async fn cmd_host(
     println!(
         "  Rail / Ask   : {rail} @ {effective_rate} units / {effective_denom} slices (total {total_units} units)"
     );
+    if let Some(ref url) = facilitator_url {
+        println!("  Facilitator  : {url} (host-verified EIP-3009 settlement)");
+    }
     if !pay_to_bytes.is_empty() {
         println!("  Pay To       : 0x{}", hex::encode(&pay_to_bytes));
     }
@@ -398,10 +432,7 @@ async fn cmd_fetch(
     out: PathBuf,
     rail_override: Option<String>,
     deposit_cap: Option<u128>,
-    facilitator_url_arg: Option<String>,
     evm_key_arg: Option<String>,
-    facilitator_auth_arg: Option<String>,
-    skip_verify: bool,
     receipt_out: Option<PathBuf>,
     key: Option<PathBuf>,
     max_reconnects: u32,
@@ -416,10 +447,7 @@ async fn cmd_fetch(
         compute_scaled_cumulative_units(ticket.total_slices, ask_rate, ticket.rate_unit_slices);
     let cap = deposit_cap.unwrap_or(quoted_total);
 
-    let facilitator_url =
-        facilitator_url_arg.or_else(|| non_empty_env("VERQ_X402_FACILITATOR_URL"));
     let evm_key_src = evm_key_arg.or_else(|| non_empty_env("VERQ_EVM_PRIVATE_KEY"));
-    let bearer_token = facilitator_auth_arg.or_else(|| non_empty_env("VERQ_X402_AUTH_TOKEN"));
 
     let identity = load_or_create_identity(key.as_deref())?;
     let buyer = IrohBuyer::bind_with_relays(identity, relay).await?;
@@ -427,37 +455,33 @@ async fn cmd_fetch(
     let buyer_nonce = random_bytes::<16>()?;
 
     let mut free_adapter = FreeRailAdapter::default();
-    let mut mock_voucher_adapter =
+    let mut local_voucher_adapter =
         TestnetSettlementHook::new(rail.clone(), pay_to.clone(), cap, random_bytes::<32>()?);
-    let mut live_x402_adapter: Option<X402FacilitatorAdapter> = None;
+    let mut x402_buyer_adapter: Option<X402BuyerVoucherAdapter> = None;
 
-    let is_live_x402 = if let Some(url) = facilitator_url {
-        let key_spec = evm_key_src
-            .ok_or("--facilitator-url requires --evm-key (or VERQ_EVM_PRIVATE_KEY env var)")?;
+    let is_evm_x402 = if let Some(key_spec) = evm_key_src {
         let payer_key = load_evm_private_key(&key_spec)?;
         let pay_to_20: [u8; 20] = pay_to.as_slice().try_into().map_err(
-            |_| "HostTicket pay_to must be a 20-byte EVM address for live x402 settlement",
+            |_| "HostTicket pay_to must be a 20-byte EVM address for live x402 EIP-3009 vouchers",
         )?;
-        let mut cfg = X402FacilitatorConfig::for_rail(&rail, url, pay_to_20, cap, payer_key)?;
-        cfg.bearer_token = bearer_token;
-        cfg.verify_before_settle = !skip_verify;
-        let adapter = X402FacilitatorAdapter::new(cfg)?;
+        let cfg = X402BuyerConfig::for_rail(&rail, pay_to_20, cap, payer_key)?;
+        let adapter = X402BuyerVoucherAdapter::new(cfg)?;
         eprintln!(
-            "Live x402 v2 Settlement Enabled | payer={} | rail={rail}",
+            "EIP-3009 Cumulative Vouchers Enabled | payer={} | rail={rail}",
             adapter.payer_address_eip55()
         );
-        live_x402_adapter = Some(adapter);
+        x402_buyer_adapter = Some(adapter);
         true
     } else {
         false
     };
 
-    let adapter: &mut dyn SettlementAdapter = if let Some(ref mut x402) = live_x402_adapter {
+    let adapter: &mut dyn SettlementAdapter = if let Some(ref mut x402) = x402_buyer_adapter {
         x402
     } else if rail == "none/v1" && ask_rate == 0 {
         &mut free_adapter
     } else {
-        &mut mock_voucher_adapter
+        &mut local_voucher_adapter
     };
 
     let start = Instant::now();
@@ -507,8 +531,8 @@ async fn cmd_fetch(
     println!("VERQ Fetch Complete");
     println!("  Output File  : {}", outcome.output_path.display());
     println!(
-        "  Verified     : {} bytes ({} slices)",
-        outcome.total_bytes, outcome.total_slices
+        "  Verified     : {} / {} bytes ({} slices)",
+        outcome.total_bytes, outcome.quote.body.total_bytes, outcome.total_slices
     );
     if outcome.resumed_from_bytes > 0 {
         println!("  Resumed From : {} bytes", outcome.resumed_from_bytes);
@@ -521,13 +545,12 @@ async fn cmd_fetch(
         outcome.reconnect_count
     );
     println!(
-        "  Settlement   : rail={} | amount={} | tx_count={} | ref=0x{}",
+        "  Settlement   : rail={} | amount={} | ref=0x{}",
         outcome.receipt.body.settlement_ref.rail,
         outcome.receipt.body.settlement_ref.amount,
-        adapter.settlement_tx_count(),
         ref_hex
     );
-    if is_live_x402 && outcome.receipt.body.settlement_ref.reference.len() == 32 {
+    if is_evm_x402 && outcome.receipt.body.settlement_ref.reference.len() == 32 {
         if rail == BASE_SEPOLIA_RAIL {
             println!("  Explorer     : https://sepolia.basescan.org/tx/0x{ref_hex}");
         } else if rail == BASE_MAINNET_RAIL {
@@ -590,19 +613,27 @@ fn cmd_verify(bundle_path: &Path, file_path: Option<&Path>) -> Result<(), Box<dy
         .body
         .find_offer(&receipt.body.settlement_ref.rail)
         .expect("verified offer exists");
+    let completeness = if receipt.body.verified_bytes == quote.body.total_bytes {
+        "FULL"
+    } else {
+        "PARTIAL"
+    };
 
     println!("PASS [verq offline verifier]");
     println!("  Bundle       : {}", bundle_path.display());
     println!(
-        "  Quote Schema : v{} ({}/{} slices)",
-        quote.body.version, offer.ask_rate_per_slice, offer.rate_unit_slices
+        "  Quote Schema : v{} ({}/{} slices, signed total_bytes={})",
+        quote.body.version,
+        offer.ask_rate_per_slice,
+        offer.rate_unit_slices,
+        quote.body.total_bytes
     );
     println!(
         "  ContentId    : {}",
         hex::encode(receipt.body.content_id.to_bytes())
     );
     println!(
-        "  Verified     : {} bytes ({} slices, range [{}..{}))",
+        "  Verified     : {} bytes ({} slices, range [{}..{}), {completeness})",
         receipt.body.verified_bytes,
         receipt.body.verified_slices,
         receipt.body.verified_range.start,

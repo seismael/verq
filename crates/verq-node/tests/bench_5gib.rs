@@ -1,5 +1,7 @@
 //! Ignored release benchmark measuring sustained `iroh` QUIC throughput, constant-RAM peak RSS
-//! ceiling, and mid-transfer crash-resume timing on a real 5 GiB + 1 B on-disk file.
+//! ceiling, and mid-transfer crash-resume timing on a real 5 GiB + 1 B on-disk file under the
+//! hardened protocol (signed `QuoteBody.total_bytes`, TLS-bound `buyer_key_id`, `buyer_nonce`
+//! MACs, host-verified cumulative vouchers, and host-side net settlement).
 //!
 //! Default fixture size: `5 GiB + 1 B` (`5_368_709_121` bytes = `327_680` full 16 KiB slices
 //! plus `1` trailing 1-byte leaf = `327_681` slices).
@@ -24,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use memory_stats::memory_stats;
 use verq_core::SLICE_QUANTUM_BYTES;
-use verq_market::{CreditWindowParams, Ed25519Identity, SettlementAdapter, verify_receipt_offline};
+use verq_market::{CreditWindowParams, Ed25519Identity, verify_receipt_offline};
 use verq_node::{
     BASE_SEPOLIA_RAIL, BaoBlob, FaultMode, FetchToFileRequest, IrohBuyer, IrohHost, NodeError,
     TestnetSettlementHook,
@@ -42,7 +44,7 @@ const GEN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// 1 atomic USDC unit ($0.000001) per 16 KiB slice (~$0.0655/GiB -> ~$0.3277 per 5 GiB).
 const RATE_PER_SLICE_USDC_ATOMIC: u128 = 1;
 
-/// RAII temp-directory guard ensuring 10 GiB of temporary benchmark files are always removed.
+/// RAII temp-directory guard ensuring ~10 GiB of temporary benchmark files are always removed.
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -263,11 +265,13 @@ async fn bench_5gib_throughput_ram_ceiling_and_resume_timing() {
     )
     .await
     .expect("spawn live 5 GiB iroh host");
+    assert_eq!(host.quote().body.total_bytes, total_bytes);
 
     let session_id = [0x5E; 16];
     let buyer_nonce = [0x5F; 16];
 
-    // Step 2: Phase 1 — Transfer first 50% over live QUIC, write `.verq.resume`, simulate crash.
+    // Step 2: Phase 1 — Transfer first 50% over live QUIC with host-verified cumulative vouchers,
+    // persist `.verq.resume`, and simulate a mid-transfer process crash.
     let buyer1 = IrohBuyer::bind(buyer_id.clone())
         .await
         .expect("bind buyer1");
@@ -297,7 +301,8 @@ async fn bench_5gib_throughput_ram_ceiling_and_resume_timing() {
         matches!(pause_res, Err(NodeError::StreamSeveredMidSlice { .. })),
         "expected clean mid-transfer checkpoint pause, got {pause_res:?}"
     );
-    assert_eq!(adapter1.settlement_tx_count(), 0);
+    assert!(adapter1.voucher_updates() >= 1);
+    assert_eq!(host.verifier_settlement_tx_count(), 0);
     assert!(IrohBuyer::resume_path_for(&dst_path).exists());
     buyer1.shutdown().await;
 
@@ -310,7 +315,8 @@ async fn bench_5gib_throughput_ram_ceiling_and_resume_timing() {
         f.write_all(&[0xEE; 8_192]).expect("append simulated junk");
     }
 
-    // Step 3: Phase 2 — Cold-start brand-new IrohBuyer, resume from `.verq.resume`, finish + settle.
+    // Step 3: Phase 2 — Cold-start brand-new IrohBuyer (same TLS identity + voucher key),
+    // resume from `.verq.resume`, finish remaining 50%, and execute single net host settlement.
     let resume_start = Instant::now();
     let buyer2 = IrohBuyer::bind(buyer_id)
         .await
@@ -348,18 +354,27 @@ async fn bench_5gib_throughput_ram_ceiling_and_resume_timing() {
     .expect("offline Quote + Receipt verification must pass");
     let verify_dur = verify_start.elapsed();
 
+    assert_eq!(outcome.quote.body.total_bytes, total_bytes);
     assert_eq!(outcome.resumed_from_bytes, half_bytes);
     assert_eq!(outcome.total_bytes, total_bytes);
     assert_eq!(outcome.total_slices, total_slices);
     assert_eq!(outcome.receipt.body.verified_bytes, total_bytes);
     assert_eq!(outcome.receipt.body.verified_slices, total_slices);
     assert_eq!(outcome.receipt.body.settlement_ref.amount, total_units);
-    assert_eq!(adapter2.settlement_tx_count(), 1);
+    assert!(outcome.receipt.host_sig.is_some());
+    assert_eq!(host.verifier_settlement_tx_count(), 1);
     assert!(!IrohBuyer::resume_path_for(&dst_path).exists());
     assert_eq!(
         fs::metadata(&dst_path).expect("dst metadata").len(),
         total_bytes
     );
+
+    let (h_slices, h_bytes, _, h_unpaid) = host
+        .session_snapshot(&session_id)
+        .expect("host session snapshot");
+    assert_eq!(h_slices, total_slices);
+    assert_eq!(h_bytes, total_bytes);
+    assert_eq!(h_unpaid, 0);
 
     // Spot-check start, exact 50% crash/resume seam, and final trailing bytes in O(1) RAM.
     let window = usize::try_from(total_bytes.min(65_536)).expect("window fit");
@@ -407,7 +422,7 @@ async fn bench_5gib_throughput_ram_ceiling_and_resume_timing() {
         outcome.resumed_from_bytes
     );
     println!(
-        "  Combined Transfer   : {:.2}s | {:.1} MiB/s ({:.2} Gbps) | 1 net settlement tx",
+        "  Combined Transfer   : {:.2}s | {:.1} MiB/s ({:.2} Gbps) | 1 host net settlement tx",
         total_transfer_dur.as_secs_f64(),
         mib_per_sec(total_bytes, total_transfer_dur),
         gbps(total_bytes, total_transfer_dur)

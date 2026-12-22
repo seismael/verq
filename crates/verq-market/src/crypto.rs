@@ -1,15 +1,16 @@
-//! Cryptographic signing, `SliceAck` all-counter MACs, and offline `Quote` + `Receipt` verification
-//! (supporting both v0.1 per-slice and v0.2 scaled `rate_unit_slices` offers).
+//! Cryptographic signing, `SliceAck` all-counter + `buyer_nonce` MACs, live/offline `Quote`
+//! validation, offline `Receipt` verification, and strict host-side session receipt validation.
 
 use core::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use verq_core::{
-    ContentId, Digest32, KeyId, SLICE_QUANTUM_BYTES, SessionId, compute_scaled_cumulative_units,
+    ContentId, Digest32, KeyId, Nonce16, SLICE_QUANTUM_BYTES, SessionId,
+    compute_scaled_cumulative_units,
 };
 
 use crate::MarketError;
-use crate::types::{Quote, QuoteBody, Receipt, ReceiptBody};
+use crate::types::{ByteRange, Quote, QuoteBody, Receipt, ReceiptBody, SettlementRef};
 
 /// Algorithm ID for Ed25519 in `verq-market/0.1` & `0.2` (`iroh` alignment).
 pub const ED25519_ALG_ID: u16 = 0x0101;
@@ -30,13 +31,15 @@ pub fn derive_key_id(sig_alg_id: u16, raw_pub_key: &[u8]) -> KeyId {
     *hasher.finalize().as_bytes()
 }
 
-/// Computes the symmetric `SliceAck` MAC covering **all** cumulative counters:
-/// `session_id || content_id || cumulative_verified_slices || cumulative_verified_bytes || cumulative_billable_units`.
+/// Computes the symmetric `SliceAck` MAC covering `buyer_nonce` and **all** cumulative counters:
+/// `DST_SLICE_ACK_MAC || session_id || content_id || buyer_nonce || slices || bytes || units`.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn compute_slice_ack_mac(
     tls_exporter_secret: &[u8; 32],
     session_id: &SessionId,
     content_id: &ContentId,
+    buyer_nonce: &Nonce16,
     cumulative_verified_slices: u64,
     cumulative_verified_bytes: u64,
     cumulative_billable_units: u128,
@@ -45,6 +48,7 @@ pub fn compute_slice_ack_mac(
     hasher.update(DST_SLICE_ACK_MAC);
     hasher.update(session_id);
     hasher.update(&content_id.to_bytes());
+    hasher.update(buyer_nonce);
     hasher.update(&cumulative_verified_slices.to_be_bytes());
     hasher.update(&cumulative_verified_bytes.to_be_bytes());
     hasher.update(&cumulative_billable_units.to_be_bytes());
@@ -72,6 +76,12 @@ impl Ed25519Identity {
         Self {
             signing_key: SigningKey::from_bytes(&seed),
         }
+    }
+
+    /// Returns the raw 32-byte Ed25519 seed for binding `iroh::SecretKey` to the same TLS identity.
+    #[must_use]
+    pub fn secret_seed_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
     }
 
     #[must_use]
@@ -105,7 +115,10 @@ impl Ed25519Identity {
         })
     }
 
-    /// Optionally countersigns an existing `Receipt` over its canonical `ReceiptBody`.
+    /// Low-level countersignature over canonical `ReceiptBody`.
+    ///
+    /// Live hosts MUST call `validate_receipt_against_session` (or `HostSession::validate_and_countersign_receipt`)
+    /// before invoking this method.
     pub fn countersign_receipt_as_host(&self, receipt: &mut Receipt) -> Result<(), MarketError> {
         let preimage = build_signed_preimage(DST_RECEIPT_SIG, &receipt.body.encode_canonical()?);
         let sig = self.signing_key.sign(&preimage);
@@ -114,7 +127,7 @@ impl Ed25519Identity {
     }
 }
 
-/// Offline verification of a host-signed `Quote` (schema invariants, validity bounds, key ID, signature).
+/// Offline verification of a host-signed `Quote` (time-independent for historical auditing).
 pub fn verify_quote_offline(quote: &Quote, host_pubkey: &[u8; 32]) -> Result<(), MarketError> {
     quote.body.validate()?;
     if quote.body.validity.not_after_ms < quote.body.validity.not_before_ms {
@@ -130,6 +143,19 @@ pub fn verify_quote_offline(quote: &Quote, host_pubkey: &[u8; 32]) -> Result<(),
     }
     let preimage = build_signed_preimage(DST_QUOTE_SIG, &quote.body.encode_canonical()?);
     verify_ed25519_strict(host_pubkey, &preimage, &quote.host_sig)
+}
+
+/// Live session-start verification of a `Quote`, enforcing `not_before_ms <= now_ms <= not_after_ms`.
+pub fn verify_quote_live(
+    quote: &Quote,
+    host_pubkey: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), MarketError> {
+    verify_quote_offline(quote, host_pubkey)?;
+    if now_ms < quote.body.validity.not_before_ms || now_ms > quote.body.validity.not_after_ms {
+        return Err(MarketError::QuoteExpiredOrNotYetValid);
+    }
+    Ok(())
 }
 
 /// Offline verification of a `Receipt` AND its referenced `Quote`.
@@ -175,6 +201,7 @@ pub fn verify_receipt_offline(
         receipt.body.verified_bytes,
         receipt.body.verified_range.start,
         receipt.body.verified_range.end,
+        quote.body.total_bytes,
     )?;
 
     let body_cbor = receipt.body.encode_canonical()?;
@@ -188,15 +215,99 @@ pub fn verify_receipt_offline(
     Ok(())
 }
 
+/// Authoritative host-side session snapshot checked before countersigning a buyer's `Receipt`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedSessionReceipt<'a> {
+    pub session_id: &'a SessionId,
+    pub buyer_nonce: &'a Nonce16,
+    pub buyer_pubkey: &'a [u8; 32],
+    pub expected_verified_slices: u64,
+    pub expected_verified_bytes: u64,
+    pub expected_verified_range: ByteRange,
+    pub expected_session_binding_mac: &'a Digest32,
+    pub expected_settlement_ref: &'a SettlementRef,
+}
+
+/// Strict host-side validation that MUST pass before a host countersigns any buyer-presented `Receipt`.
+///
+/// Closes the blind countersignature oracle vulnerability by verifying every `ReceiptBody` field
+/// against the host's own monotonic `SessionAccounting`, active `tls_exporter_secret` MAC,
+/// host-authoritative `SettlementRef`, and strict `buyer_ack_sig` against the authenticated `buyer_pubkey`.
+pub fn validate_receipt_against_session(
+    quote: &Quote,
+    receipt: &Receipt,
+    host_pubkey: &[u8; 32],
+    expected: &ExpectedSessionReceipt<'_>,
+) -> Result<(), MarketError> {
+    if expected.expected_verified_slices == 0 || expected.expected_verified_bytes == 0 {
+        return Err(MarketError::ReceiptValidationFailed(
+            "cannot countersign receipt for zero-byte session",
+        ));
+    }
+    if receipt.body.session_id != *expected.session_id {
+        return Err(MarketError::ReceiptValidationFailed("session_id mismatch"));
+    }
+    if receipt.body.quote_id != quote.body.quote_id {
+        return Err(MarketError::ReceiptValidationFailed("quote_id mismatch"));
+    }
+    if receipt.body.content_id != quote.body.content_id {
+        return Err(MarketError::ReceiptValidationFailed("content_id mismatch"));
+    }
+    if receipt.body.buyer_nonce != *expected.buyer_nonce {
+        return Err(MarketError::ReceiptValidationFailed("buyer_nonce mismatch"));
+    }
+    if receipt.body.verified_slices != expected.expected_verified_slices {
+        return Err(MarketError::ReceiptValidationFailed(
+            "verified_slices does not match host SessionAccounting",
+        ));
+    }
+    if receipt.body.verified_bytes != expected.expected_verified_bytes {
+        return Err(MarketError::ReceiptValidationFailed(
+            "verified_bytes does not match host SessionAccounting",
+        ));
+    }
+    if receipt.body.verified_range != expected.expected_verified_range {
+        return Err(MarketError::ReceiptValidationFailed(
+            "verified_range does not match host session range",
+        ));
+    }
+    if !ct_eq_32(
+        &receipt.body.session_binding_mac,
+        expected.expected_session_binding_mac,
+    ) {
+        return Err(MarketError::ReceiptValidationFailed(
+            "session_binding_mac does not match host exporter MAC",
+        ));
+    }
+    if receipt.body.settlement_ref != *expected.expected_settlement_ref {
+        return Err(MarketError::ReceiptValidationFailed(
+            "settlement_ref does not match host settled reference",
+        ));
+    }
+    if receipt.host_sig.is_some() {
+        return Err(MarketError::ReceiptValidationFailed(
+            "incoming buyer receipt must omit host_sig before countersigning",
+        ));
+    }
+
+    verify_receipt_offline(quote, receipt, host_pubkey, expected.buyer_pubkey)
+}
+
 fn validate_verified_counts(
     slices: u64,
     bytes: u64,
     range_start: u64,
     range_end: u64,
+    quote_total_bytes: u64,
 ) -> Result<(), MarketError> {
     if range_end < range_start || (range_end - range_start) != bytes {
         return Err(MarketError::InvalidField(
             "verified_range length does not equal verified_bytes",
+        ));
+    }
+    if range_end > quote_total_bytes {
+        return Err(MarketError::InvalidField(
+            "verified_range.end exceeds signed Quote.total_bytes",
         ));
     }
     let quantum = SLICE_QUANTUM_BYTES as u64;
@@ -236,4 +347,12 @@ fn verify_ed25519_strict(
     let sig = Signature::from_bytes(&sig_arr);
     vk.verify_strict(message, &sig)
         .map_err(|_| MarketError::CryptoFailed("Ed25519 signature verification failed"))
+}
+
+fn ct_eq_32(a: &Digest32, b: &Digest32) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }

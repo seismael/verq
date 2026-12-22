@@ -1,5 +1,5 @@
-//! Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster, multi-GB disk-streaming buyer, and live
-//! Base Sepolia x402 v2 HTTP facilitator settlement adapter for VERQ (`verq-market/0`).
+//! Live `iroh 1.7` + `iroh-blobs 0.105` QUIC hoster, multi-GB disk-streaming buyer, and
+//! host-verified Base Sepolia / Base Mainnet x402 v2 HTTP facilitator settlement (`verq-market/0`).
 
 #![forbid(unsafe_code)]
 
@@ -55,14 +55,14 @@ pub enum NodeError {
 pub use bao::BaoBlob;
 pub use buyer::{FetchToFileRequest, FileTransferOutcome, IrohBuyer, TransferOutcome};
 pub use host::{FaultMode, HostConfig, IrohHost};
-pub use settlement_hook::{SettlementMode, TestnetSettlementHook};
+pub use settlement_hook::{TestnetHostVerifier, TestnetSettlementHook};
 pub use verq_market::bao::{encode_slice_range, verify_and_decode_slice_range};
 pub use wire::derive_connection_exporter_secret;
 pub use x402::{
     BASE_MAINNET_CHAIN_ID, BASE_MAINNET_RAIL, BASE_MAINNET_USDC_ASSET, BASE_MAINNET_USDC_NAME,
     BASE_SEPOLIA_CHAIN_ID, BASE_SEPOLIA_RAIL, BASE_SEPOLIA_USDC_ASSET, BASE_SEPOLIA_USDC_NAME,
-    DEFAULT_FACILITATOR_URL, Eip3009Authorization, USDC_EIP712_VERSION, X402FacilitatorAdapter,
-    X402FacilitatorConfig, X402SettleRequest, X402SettleResponse, X402VerifyResponse,
-    compute_eip3009_signing_digest, format_eip55_address, parse_evm_address,
-    recover_eip3009_signer,
+    DEFAULT_FACILITATOR_URL, Eip3009Authorization, ExactEvmPayload, USDC_EIP712_VERSION,
+    X402BuyerConfig, X402BuyerVoucherAdapter, X402HostConfig, X402HostVerifier, X402SettleRequest,
+    X402SettleResponse, X402VerifyResponse, compute_eip3009_signing_digest, format_eip55_address,
+    parse_evm_address, recover_eip3009_signer,
 };

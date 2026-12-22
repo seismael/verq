@@ -1,11 +1,11 @@
 //! Canonical 4-message VERQ Market Vocabulary (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`)
-//! supporting both `v0.1` (per-slice) and `v0.2` (optional `rate_unit_slices` denominator)
-//! `RailOffer` pricing, plus `VerificationBundle` for offline Rust & Python `cbor2` conformance.
+//! with signed `QuoteBody.total_bytes` (key `10`), `v0.2` optional `RailOffer.rate_unit_slices`
+//! (key `4`), optional `SliceAck.payment_voucher` (key `7`), and `VerificationBundle`.
 
 use ciborium::value::Value;
 use verq_core::{
     ContentId, Digest32, KeyId, Nonce16, QuoteId, SLICE_QUANTUM_BYTES, SessionId,
-    compute_scaled_cumulative_units,
+    compute_scaled_cumulative_units, slice_count_for_bytes,
 };
 
 use crate::MarketError;
@@ -21,7 +21,7 @@ pub const MARKET_SCHEMA_VERSION_V1: u64 = 1;
 /// v0.2 schema version (allows optional `RailOffer` key `4: rate_unit_slices >= 2`).
 pub const MARKET_SCHEMA_VERSION_V2: u64 = 2;
 
-/// Default backwards-compatible v0.1 schema version alias.
+/// Default v0.1 schema version alias.
 pub const MARKET_SCHEMA_VERSION: u64 = MARKET_SCHEMA_VERSION_V1;
 
 /// Per-rail pricing offer inside `QuoteBody`.
@@ -240,7 +240,7 @@ impl ValidityWindow {
     }
 }
 
-/// Signed body of Message 1 (`Quote`).
+/// Signed body of Message 1 (`Quote`), committing to exact artifact length via key `10: total_bytes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuoteBody {
     pub version: u64,
@@ -252,10 +252,11 @@ pub struct QuoteBody {
     pub sla: SlaCommitment,
     pub validity: ValidityWindow,
     pub host_key_id: KeyId,
+    pub total_bytes: u64,
 }
 
 impl QuoteBody {
-    /// Validates `QuoteBody` schema version, `slice_size`, and every `RailOffer`.
+    /// Validates `QuoteBody` schema version, `slice_size`, non-zero `total_bytes`, and every `RailOffer`.
     pub fn validate(&self) -> Result<(), MarketError> {
         if self.version != MARKET_SCHEMA_VERSION_V1 && self.version != MARKET_SCHEMA_VERSION_V2 {
             return Err(MarketError::InvalidField("unsupported QuoteBody version"));
@@ -263,10 +264,21 @@ impl QuoteBody {
         if self.slice_size as usize != SLICE_QUANTUM_BYTES {
             return Err(MarketError::InvalidField("slice_size must be 16384"));
         }
+        if self.total_bytes == 0 {
+            return Err(MarketError::InvalidField(
+                "QuoteBody.total_bytes must be >= 1",
+            ));
+        }
         for offer in &self.offers {
             offer.validate(self.version)?;
         }
         Ok(())
+    }
+
+    /// Derives total 16 KiB slices deterministically from the signed `total_bytes`.
+    #[must_use]
+    pub const fn total_slices(&self) -> u64 {
+        slice_count_for_bytes(self.total_bytes)
     }
 
     #[must_use]
@@ -285,6 +297,7 @@ impl QuoteBody {
             (cbor_u64(7), self.sla.to_cbor_value()),
             (cbor_u64(8), self.validity.to_cbor_value()),
             (cbor_u64(9), Value::Bytes(self.host_key_id.to_vec())),
+            (cbor_u64(10), cbor_u64(self.total_bytes)),
         ])
     }
 
@@ -295,7 +308,7 @@ impl QuoteBody {
 
     pub fn from_cbor_value(v: &Value) -> Result<Self, MarketError> {
         let map = parse_int_key_map(v)?;
-        if map.len() != 9 {
+        if map.len() != 10 {
             return Err(MarketError::InvalidCbor("unexpected QuoteBody field count"));
         }
         let version = expect_u64(req_field(&map, 1)?)?;
@@ -321,6 +334,12 @@ impl QuoteBody {
         let sla = SlaCommitment::from_cbor_value(req_field(&map, 7)?)?;
         let validity = ValidityWindow::from_cbor_value(req_field(&map, 8)?)?;
         let host_key_id = expect_fixed::<32>(req_field(&map, 9)?)?;
+        let total_bytes = expect_u64(req_field(&map, 10)?)?;
+        if total_bytes == 0 {
+            return Err(MarketError::InvalidField(
+                "QuoteBody.total_bytes must be >= 1",
+            ));
+        }
 
         Ok(Self {
             version,
@@ -332,6 +351,7 @@ impl QuoteBody {
             sla,
             validity,
             host_key_id,
+            total_bytes,
         })
     }
 
@@ -435,7 +455,8 @@ impl RangeRequest {
     }
 }
 
-/// Message 3: Cumulative, symmetric-MAC-authenticated `SliceAck`.
+/// Message 3: Cumulative, symmetric-MAC-authenticated `SliceAck` with optional `payment_voucher`
+/// (omitted on free rails; mandatory non-empty rail voucher on paid rails).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceAck {
     pub session_id: SessionId,
@@ -444,12 +465,25 @@ pub struct SliceAck {
     pub cumulative_verified_bytes: u64,
     pub cumulative_billable_units: u128,
     pub session_binding_mac: Digest32,
+    pub payment_voucher: Option<Vec<u8>>,
 }
 
 impl SliceAck {
+    /// Validates canonical `SliceAck` encoding rules (`payment_voucher`, if present, must be non-empty).
+    pub fn validate(&self) -> Result<(), MarketError> {
+        if let Some(voucher) = &self.payment_voucher
+            && voucher.is_empty()
+        {
+            return Err(MarketError::InvalidCbor(
+                "canonical CBOR forbids empty SliceAck key 7 (payment_voucher)",
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_cbor_value(&self) -> Value {
-        Value::Map(vec![
+        let mut fields = vec![
             (cbor_u64(1), Value::Bytes(self.session_id.to_vec())),
             (
                 cbor_u64(2),
@@ -459,22 +493,38 @@ impl SliceAck {
             (cbor_u64(4), cbor_u64(self.cumulative_verified_bytes)),
             (cbor_u64(5), cbor_u128(self.cumulative_billable_units)),
             (cbor_u64(6), Value::Bytes(self.session_binding_mac.to_vec())),
-        ])
+        ];
+        if let Some(voucher) = &self.payment_voucher {
+            fields.push((cbor_u64(7), Value::Bytes(voucher.clone())));
+        }
+        Value::Map(fields)
     }
 
     pub fn encode_canonical(&self) -> Result<Vec<u8>, MarketError> {
+        self.validate()?;
         encode_canonical_value(&self.to_cbor_value())
     }
 
     pub fn decode_canonical(bytes: &[u8]) -> Result<Self, MarketError> {
         let v = decode_exact_value(bytes)?;
         let map = parse_int_key_map(&v)?;
-        if map.len() != 6 {
+        if map.len() != 6 && map.len() != 7 {
             return Err(MarketError::InvalidCbor("unexpected SliceAck field count"));
         }
         let cid_raw = expect_fixed::<35>(req_field(&map, 2)?)?;
         let content_id = ContentId::from_bytes(&cid_raw)
             .map_err(|_| MarketError::InvalidField("invalid ContentId in SliceAck"))?;
+        let payment_voucher = if map.len() == 7 {
+            let raw = expect_bytes(req_field(&map, 7)?)?.to_vec();
+            if raw.is_empty() {
+                return Err(MarketError::InvalidCbor(
+                    "canonical CBOR forbids empty SliceAck key 7 (payment_voucher)",
+                ));
+            }
+            Some(raw)
+        } else {
+            None
+        };
         Ok(Self {
             session_id: expect_fixed::<16>(req_field(&map, 1)?)?,
             content_id,
@@ -482,6 +532,7 @@ impl SliceAck {
             cumulative_verified_bytes: expect_u64(req_field(&map, 4)?)?,
             cumulative_billable_units: expect_u128(req_field(&map, 5)?)?,
             session_binding_mac: expect_fixed::<32>(req_field(&map, 6)?)?,
+            payment_voucher,
         })
     }
 }

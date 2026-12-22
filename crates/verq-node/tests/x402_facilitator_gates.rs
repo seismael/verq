@@ -1,13 +1,12 @@
-//! End-to-end Base Sepolia x402 v2 HTTP facilitator integration tests:
-//! 1. Runs a real local HTTP x402 v2 facilitator (`POST /verify` + `POST /settle`) that validates
-//!    the v2 JSON envelope, reconstructs the Base Sepolia USDC EIP-712 digest, and recovers the
-//!    secp256k1 signer address via `k256`.
-//! 2. Executes a live `iroh` QUIC disk-backed transfer via `IrohHost` + `IrohBuyer::fetch_verified_to_file`
-//!    settled through `X402FacilitatorAdapter`.
-//! 3. Asserts single net settlement (`1` `/verify`, `1` `/settle`), verifies the live 32-byte tx
-//!    hash is embedded inside `ReceiptBody.settlement_ref.reference`, and exports
-//!    `vectors/gate5_x402_sepolia_bundle.cbor` for `conformance/python/verify_receipt.py`.
-//! 4. Verifies fail-closed rejection when the facilitator returns `success: false` (zero receipt).
+//! End-to-end host-verified Base Sepolia x402 v2 HTTP facilitator integration tests:
+//! 1. Live `iroh` QUIC disk transfer where buyer attaches cumulative EIP-3009 vouchers on
+//!    `SliceAck` and **host** verifies them locally before releasing credit, then executes
+//!    one net `POST /verify` + `POST /settle` and emits `vectors/gate5_x402_sepolia_bundle.cbor`.
+//! 2. Facilitator rejection (`insufficient_funds`) fails closed with zero host settlement & no receipt.
+//! 3. Buyer ghosting at 50%: buyer disconnects without finalizing, and **host** unilaterally
+//!    calls `settle_session_unilaterally(&session_id)` to settle the exact 50% delivered on-chain.
+
+#![forbid(unsafe_code)]
 
 use std::fs;
 use std::path::Path;
@@ -18,30 +17,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use verq_core::SLICE_QUANTUM_BYTES;
-use verq_market::{CreditWindowParams, Ed25519Identity, SettlementAdapter, verify_receipt_offline};
+use verq_market::{CreditWindowParams, Ed25519Identity, ValidityWindow, verify_receipt_offline};
 use verq_node::{
     BASE_SEPOLIA_CHAIN_ID, BASE_SEPOLIA_RAIL, BASE_SEPOLIA_USDC_ASSET, BASE_SEPOLIA_USDC_NAME,
-    BaoBlob, FaultMode, FetchToFileRequest, IrohBuyer, IrohHost, USDC_EIP712_VERSION,
-    X402FacilitatorAdapter, X402FacilitatorConfig, X402SettleRequest, X402SettleResponse,
-    X402VerifyResponse, compute_eip3009_signing_digest, format_eip55_address, parse_evm_address,
+    BaoBlob, FaultMode, FetchToFileRequest, HostConfig, IrohBuyer, IrohHost, NodeError,
+    USDC_EIP712_VERSION, X402BuyerConfig, X402BuyerVoucherAdapter, X402HostConfig,
+    X402HostVerifier, X402SettleRequest, X402SettleResponse, X402VerifyResponse,
+    compute_eip3009_signing_digest, format_eip55_address, parse_evm_address,
     recover_eip3009_signer,
 };
 
-struct LoopbackFacilitatorState {
+struct MockFacilitatorState {
     expected_pay_to: [u8; 20],
     expected_payer: [u8; 20],
     tx_hash_to_return: [u8; 32],
     reject_settle: bool,
     verify_calls: AtomicU64,
     settle_calls: AtomicU64,
+    last_settled_amount: AtomicU64,
 }
 
-async fn spawn_loopback_x402_facilitator(
-    state: Arc<LoopbackFacilitatorState>,
+async fn spawn_mock_x402_facilitator(
+    state: Arc<MockFacilitatorState>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind loopback facilitator");
+        .expect("bind mock facilitator");
     let addr = listener.local_addr().expect("local addr");
     let base_url = format!("http://{addr}");
 
@@ -56,8 +57,7 @@ async fn spawn_loopback_x402_facilitator(
                     return;
                 };
 
-                let parsed: Result<X402SettleRequest, _> = serde_json::from_slice(&body);
-                let Ok(req) = parsed else {
+                let Ok(req) = serde_json::from_slice::<X402SettleRequest>(&body) else {
                     write_http_json(
                         &mut stream,
                         "400 Bad Request",
@@ -67,28 +67,31 @@ async fn spawn_loopback_x402_facilitator(
                     return;
                 };
 
-                if let Err(reason) = validate_eip3009_request(&st, &req) {
-                    if path == "/verify" {
-                        let resp = X402VerifyResponse {
-                            is_valid: false,
-                            invalid_reason: Some(reason),
-                            payer: None,
-                        };
-                        let json = serde_json::to_string(&resp).expect("json");
-                        write_http_json(&mut stream, "200 OK", &json).await;
-                    } else {
-                        let resp = X402SettleResponse {
-                            success: false,
-                            transaction: None,
-                            network: Some("eip155:84532".to_owned()),
-                            payer: None,
-                            error_reason: Some(reason),
-                        };
-                        let json = serde_json::to_string(&resp).expect("json");
-                        write_http_json(&mut stream, "200 OK", &json).await;
+                let validated_amount = match validate_eip3009_request(&st, &req) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        if path == "/verify" {
+                            let resp = X402VerifyResponse {
+                                is_valid: false,
+                                invalid_reason: Some(reason),
+                                payer: None,
+                            };
+                            let json = serde_json::to_string(&resp).expect("json");
+                            write_http_json(&mut stream, "200 OK", &json).await;
+                        } else {
+                            let resp = X402SettleResponse {
+                                success: false,
+                                transaction: None,
+                                network: Some("eip155:84532".to_owned()),
+                                payer: None,
+                                error_reason: Some(reason),
+                            };
+                            let json = serde_json::to_string(&resp).expect("json");
+                            write_http_json(&mut stream, "200 OK", &json).await;
+                        }
+                        return;
                     }
-                    return;
-                }
+                };
 
                 if path == "/verify" {
                     st.verify_calls.fetch_add(1, Ordering::SeqCst);
@@ -110,6 +113,8 @@ async fn spawn_loopback_x402_facilitator(
                             error_reason: Some("insufficient_funds".to_owned()),
                         }
                     } else {
+                        st.last_settled_amount
+                            .store(validated_amount as u64, Ordering::SeqCst);
                         X402SettleResponse {
                             success: true,
                             transaction: Some(format!("0x{}", hex::encode(st.tx_hash_to_return))),
@@ -131,9 +136,9 @@ async fn spawn_loopback_x402_facilitator(
 }
 
 fn validate_eip3009_request(
-    st: &LoopbackFacilitatorState,
+    st: &MockFacilitatorState,
     req: &X402SettleRequest,
-) -> Result<(), String> {
+) -> Result<u128, String> {
     if req.x402_version != 2 || req.payment_payload.x402_version != 2 {
         return Err("expected x402Version == 2".to_owned());
     }
@@ -186,7 +191,7 @@ fn validate_eip3009_request(
     if recovered != from || recovered != st.expected_payer {
         return Err("EIP-3009 signature recovery mismatch".to_owned());
     }
-    Ok(())
+    Ok(value)
 }
 
 async fn read_http_post(stream: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
@@ -222,6 +227,9 @@ async fn read_http_post(stream: &mut tokio::net::TcpStream) -> Option<(String, V
         }
         buf.extend_from_slice(&tmp[..n]);
     }
+    if buf.len() < header_end + content_len {
+        return None;
+    }
     Some((path, buf[header_end..header_end + content_len].to_vec()))
 }
 
@@ -244,65 +252,85 @@ fn unique_temp_dir(label: &str) -> std::path::PathBuf {
     dir
 }
 
+fn live_validity() -> ValidityWindow {
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("u64 ms");
+    ValidityWindow {
+        not_before_ms: now_ms.saturating_sub(60_000),
+        not_after_ms: now_ms.saturating_add(3_600_000),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_iroh_transfer_settles_via_x402_v2_facilitator_and_emits_python_bundle() {
-    const RATE_PER_SLICE: u128 = 100; // 100 * 10^-6 USDC per 16 KiB slice
-    // 32 full slices (512 KiB) + 1-byte trailing slice = 33 slices -> 3,300 atomic USDC units.
-    let total_len = 32 * SLICE_QUANTUM_BYTES + 1;
+async fn live_iroh_transfer_settles_on_host_via_x402_v2_facilitator_and_emits_python_bundle() {
+    const RATE_PER_SLICE: u128 = 100;
+    let total_len = 32 * SLICE_QUANTUM_BYTES + 1; // 33 slices -> 3,300 atomic USDC units
     let mut raw = vec![0u8; total_len];
     for (i, b) in raw.iter_mut().enumerate() {
         *b = ((i.wrapping_mul(41).wrapping_add(3)) & 0xFF) as u8;
     }
 
-    let tmp = unique_temp_dir("x402_settle");
+    let tmp = unique_temp_dir("x402_host_settle");
     let src_path = tmp.join("weights.gguf");
     let out_path = tmp.join("fetched_weights.gguf");
     fs::write(&src_path, &raw).expect("write source");
 
     let pay_to = parse_evm_address("0x209693Bc6afc0C5328bA36FaF03C514EF312287C").expect("pay_to");
     let payer_priv_key = [0x5A; 32];
-    let probe_adapter = X402FacilitatorAdapter::new(
-        X402FacilitatorConfig::base_sepolia("http://127.0.0.1:1", pay_to, 1, payer_priv_key)
-            .expect("probe cfg"),
+    let mut buyer_adapter = X402BuyerVoucherAdapter::new(
+        X402BuyerConfig::base_sepolia(pay_to, 33 * RATE_PER_SLICE, payer_priv_key)
+            .expect("buyer cfg"),
     )
-    .expect("probe adapter");
-    let expected_payer = probe_adapter.payer_address();
-    let returned_tx_hash = [0xAB; 32];
+    .expect("buyer adapter");
+    let simulated_live_tx_hash = [0xAB; 32];
 
-    let fac_state = Arc::new(LoopbackFacilitatorState {
+    let fac_state = Arc::new(MockFacilitatorState {
         expected_pay_to: pay_to,
-        expected_payer,
-        tx_hash_to_return: returned_tx_hash,
+        expected_payer: buyer_adapter.payer_address(),
+        tx_hash_to_return: simulated_live_tx_hash,
         reject_settle: false,
         verify_calls: AtomicU64::new(0),
         settle_calls: AtomicU64::new(0),
+        last_settled_amount: AtomicU64::new(0),
     });
-    let (fac_url, fac_task) = spawn_loopback_x402_facilitator(Arc::clone(&fac_state)).await;
+    let (fac_url, fac_task) = spawn_mock_x402_facilitator(Arc::clone(&fac_state)).await;
 
     let blob = BaoBlob::from_file(&src_path).expect("index disk blob");
     let host_id = Ed25519Identity::from_seed([0x81; 32]);
     let buyer_id = Ed25519Identity::from_seed([0x82; 32]);
 
-    let host = IrohHost::spawn(
-        host_id,
+    let host_verifier = X402HostVerifier::new(
+        X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host x402 cfg"),
+    )
+    .expect("host verifier");
+
+    let host = IrohHost::spawn_with_config(HostConfig {
+        identity: host_id,
+        quote_id: [0xA9; 16],
         blob,
-        BASE_SEPOLIA_RAIL,
-        RATE_PER_SLICE,
-        pay_to.to_vec(),
-        CreditWindowParams {
+        rail: BASE_SEPOLIA_RAIL.to_owned(),
+        ask_rate_per_slice: RATE_PER_SLICE,
+        rate_unit_slices: 1,
+        pay_to: pay_to.to_vec(),
+        credit_window: CreditWindowParams {
             initial_bytes: 262_144,
             max_bytes: 4_194_304,
         },
-        FaultMode::None,
-    )
+        validity: live_validity(),
+        bind_addr: Some(([127, 0, 0, 1], 0).into()),
+        use_relays: false,
+        fault: FaultMode::None,
+        verifier: Some(Box::new(host_verifier)),
+    })
     .await
     .expect("spawn host");
 
     let buyer = IrohBuyer::bind(buyer_id).await.expect("bind buyer");
-    let cfg =
-        X402FacilitatorConfig::base_sepolia(&fac_url, pay_to, 33 * RATE_PER_SLICE, payer_priv_key)
-            .expect("x402 cfg");
-    let mut adapter = X402FacilitatorAdapter::new(cfg).expect("x402 adapter");
 
     let outcome = buyer
         .fetch_verified_to_file(
@@ -316,19 +344,22 @@ async fn live_iroh_transfer_settles_via_x402_v2_facilitator_and_emits_python_bun
                 max_reconnects: 1,
                 stop_after_slices: None,
             },
-            &mut adapter,
+            &mut buyer_adapter,
         )
         .await
-        .expect("live x402 settled transfer must succeed");
+        .expect("live host-settled x402 transfer must succeed");
 
-    // Single net settlement across multiple verified 16 KiB windows.
+    // Single net settlement executed BY THE HOST across multiple verified 16 KiB windows.
     assert_eq!(fac_state.verify_calls.load(Ordering::SeqCst), 1);
     assert_eq!(fac_state.settle_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(adapter.settlement_tx_count(), 1);
-    assert!(adapter.voucher_updates() >= 2);
-    assert_eq!(adapter.last_tx_hash(), Some(returned_tx_hash));
+    assert_eq!(
+        fac_state.last_settled_amount.load(Ordering::SeqCst),
+        (33 * RATE_PER_SLICE) as u64
+    );
+    assert_eq!(host.verifier_settlement_tx_count(), 1);
+    assert!(buyer_adapter.voucher_updates() >= 2);
 
-    // Exact 32-byte tx hash embedded in the signed canonical CBOR Receipt.
+    assert_eq!(outcome.quote.body.total_bytes, total_len as u64);
     assert_eq!(outcome.receipt.body.settlement_ref.rail, BASE_SEPOLIA_RAIL);
     assert_eq!(
         outcome.receipt.body.settlement_ref.amount,
@@ -336,7 +367,7 @@ async fn live_iroh_transfer_settles_via_x402_v2_facilitator_and_emits_python_bun
     );
     assert_eq!(
         outcome.receipt.body.settlement_ref.reference,
-        returned_tx_hash.to_vec()
+        simulated_live_tx_hash.to_vec()
     );
     assert_eq!(fs::read(&out_path).expect("read fetched"), raw);
 
@@ -348,7 +379,6 @@ async fn live_iroh_transfer_settles_via_x402_v2_facilitator_and_emits_python_bun
     )
     .expect("offline receipt verification must pass");
 
-    // Emit canonical CBOR bundle for independent Python `cbor2` verification.
     let bundle = outcome
         .into_verification_bundle(host.public_key_bytes(), buyer.public_key_bytes())
         .expect("bundle");
@@ -370,21 +400,21 @@ async fn live_iroh_transfer_settles_via_x402_v2_facilitator_and_emits_python_bun
 async fn x402_facilitator_rejection_fails_closed_with_zero_settlement() {
     let pay_to = parse_evm_address("0x209693Bc6afc0C5328bA36FaF03C514EF312287C").expect("pay_to");
     let payer_priv_key = [0x5B; 32];
-    let probe_adapter = X402FacilitatorAdapter::new(
-        X402FacilitatorConfig::base_sepolia("http://127.0.0.1:1", pay_to, 1, payer_priv_key)
-            .expect("probe cfg"),
+    let mut buyer_adapter = X402BuyerVoucherAdapter::new(
+        X402BuyerConfig::base_sepolia(pay_to, 100, payer_priv_key).expect("buyer cfg"),
     )
-    .expect("probe adapter");
+    .expect("buyer adapter");
 
-    let fac_state = Arc::new(LoopbackFacilitatorState {
+    let fac_state = Arc::new(MockFacilitatorState {
         expected_pay_to: pay_to,
-        expected_payer: probe_adapter.payer_address(),
+        expected_payer: buyer_adapter.payer_address(),
         tx_hash_to_return: [0xCD; 32],
         reject_settle: true,
         verify_calls: AtomicU64::new(0),
         settle_calls: AtomicU64::new(0),
+        last_settled_amount: AtomicU64::new(0),
     });
-    let (fac_url, fac_task) = spawn_loopback_x402_facilitator(Arc::clone(&fac_state)).await;
+    let (fac_url, fac_task) = spawn_mock_x402_facilitator(Arc::clone(&fac_state)).await;
 
     let blob = BaoBlob::from_mem_store(vec![0x77; SLICE_QUANTUM_BYTES])
         .await
@@ -392,26 +422,31 @@ async fn x402_facilitator_rejection_fails_closed_with_zero_settlement() {
     let host_id = Ed25519Identity::from_seed([0x83; 32]);
     let buyer_id = Ed25519Identity::from_seed([0x84; 32]);
 
-    let host = IrohHost::spawn(
-        host_id,
+    let host_verifier =
+        X402HostVerifier::new(X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host cfg"))
+            .expect("host verifier");
+
+    let host = IrohHost::spawn_with_config(HostConfig {
+        identity: host_id,
+        quote_id: [0xAA; 16],
         blob,
-        BASE_SEPOLIA_RAIL,
-        100,
-        pay_to.to_vec(),
-        CreditWindowParams {
+        rail: BASE_SEPOLIA_RAIL.to_owned(),
+        ask_rate_per_slice: 100,
+        rate_unit_slices: 1,
+        pay_to: pay_to.to_vec(),
+        credit_window: CreditWindowParams {
             initial_bytes: 262_144,
             max_bytes: 4_194_304,
         },
-        FaultMode::None,
-    )
+        validity: live_validity(),
+        bind_addr: Some(([127, 0, 0, 1], 0).into()),
+        use_relays: false,
+        fault: FaultMode::None,
+        verifier: Some(Box::new(host_verifier)),
+    })
     .await
     .expect("host");
     let buyer = IrohBuyer::bind(buyer_id).await.expect("buyer");
-
-    let mut adapter = X402FacilitatorAdapter::new(
-        X402FacilitatorConfig::base_sepolia(&fac_url, pay_to, 100, payer_priv_key).expect("cfg"),
-    )
-    .expect("adapter");
 
     let err = buyer
         .fetch_verified(
@@ -421,16 +456,135 @@ async fn x402_facilitator_rejection_fails_closed_with_zero_settlement() {
             [0x93; 16],
             [0x94; 16],
             0,
-            &mut adapter,
+            &mut buyer_adapter,
         )
         .await
-        .expect_err("rejected settlement must abort receipt finalization");
+        .expect_err("rejected host settlement must abort receipt finalization");
 
-    assert!(err.to_string().contains("insufficient_funds"));
-    assert_eq!(adapter.settlement_tx_count(), 0);
-    assert_eq!(adapter.last_tx_hash(), None);
+    assert!(matches!(
+        err,
+        NodeError::RemoteError { ref code, ref message }
+            if code == "settlement_failed" && message.contains("insufficient_funds")
+    ));
+    assert_eq!(fac_state.verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fac_state.settle_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(host.verifier_settlement_tx_count(), 0);
 
     buyer.shutdown().await;
     host.shutdown().await;
     fac_task.abort();
+}
+
+/// Host unilateral ghosting recovery:
+/// Buyer downloads 50% (16 of 32 slices), sends a valid EIP-3009 `SliceAck` voucher (`1,600` units),
+/// then abruptly disconnects without ever calling `SettleSession` or `FinalizeReceipt`.
+/// The host unilaterally calls `settle_session_unilaterally(&session_id)` and collects exact 50% payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x402_host_unilaterally_settles_verified_voucher_when_buyer_ghosts_at_50_percent() {
+    const RATE_PER_SLICE: u128 = 100;
+    let raw = vec![0x42; 32 * SLICE_QUANTUM_BYTES];
+    let tmp = unique_temp_dir("x402_ghost");
+    let src_path = tmp.join("ghost_weights.bin");
+    let out_path = tmp.join("ghost_partial.bin");
+    fs::write(&src_path, &raw).expect("write source");
+
+    let pay_to = parse_evm_address("0x209693Bc6afc0C5328bA36FaF03C514EF312287C").expect("pay_to");
+    let payer_priv_key = [0x5C; 32];
+    let mut buyer_adapter = X402BuyerVoucherAdapter::new(
+        X402BuyerConfig::base_sepolia(pay_to, 32 * RATE_PER_SLICE, payer_priv_key)
+            .expect("buyer cfg"),
+    )
+    .expect("buyer adapter");
+    let ghost_tx_hash = [0x7E; 32];
+
+    let fac_state = Arc::new(MockFacilitatorState {
+        expected_pay_to: pay_to,
+        expected_payer: buyer_adapter.payer_address(),
+        tx_hash_to_return: ghost_tx_hash,
+        reject_settle: false,
+        verify_calls: AtomicU64::new(0),
+        settle_calls: AtomicU64::new(0),
+        last_settled_amount: AtomicU64::new(0),
+    });
+    let (fac_url, fac_task) = spawn_mock_x402_facilitator(Arc::clone(&fac_state)).await;
+
+    let blob = BaoBlob::from_file(&src_path).expect("index blob");
+    let host_id = Ed25519Identity::from_seed([0x85; 32]);
+    let buyer_id = Ed25519Identity::from_seed([0x86; 32]);
+    let host_verifier =
+        X402HostVerifier::new(X402HostConfig::base_sepolia(&fac_url, pay_to).expect("host cfg"))
+            .expect("host verifier");
+
+    let host = IrohHost::spawn_with_config(HostConfig {
+        identity: host_id,
+        quote_id: [0xAB; 16],
+        blob,
+        rail: BASE_SEPOLIA_RAIL.to_owned(),
+        ask_rate_per_slice: RATE_PER_SLICE,
+        rate_unit_slices: 1,
+        pay_to: pay_to.to_vec(),
+        credit_window: CreditWindowParams {
+            initial_bytes: 262_144,
+            max_bytes: 4_194_304,
+        },
+        validity: live_validity(),
+        bind_addr: Some(([127, 0, 0, 1], 0).into()),
+        use_relays: false,
+        fault: FaultMode::None,
+        verifier: Some(Box::new(host_verifier)),
+    })
+    .await
+    .expect("spawn host");
+
+    let buyer = IrohBuyer::bind(buyer_id).await.expect("bind buyer");
+    let session_id = [0x95; 16];
+
+    // Buyer downloads first 16 slices (50%), sends EIP-3009 voucher in SliceAck, and ghosts.
+    let ghost_res = buyer
+        .fetch_verified_to_file(
+            FetchToFileRequest {
+                host_addr: host.addr(),
+                host_pubkey: host.public_key_bytes(),
+                rail: BASE_SEPOLIA_RAIL.to_owned(),
+                session_id,
+                buyer_nonce: [0x96; 16],
+                output_path: out_path,
+                max_reconnects: 0,
+                stop_after_slices: Some(16),
+            },
+            &mut buyer_adapter,
+        )
+        .await;
+    assert!(matches!(
+        ghost_res,
+        Err(NodeError::StreamSeveredMidSlice { .. })
+    ));
+    buyer.shutdown().await;
+    assert_eq!(host.verifier_settlement_tx_count(), 0);
+
+    // Host unilaterally settles the stored EIP-3009 voucher for the 16 delivered slices (1,600 units).
+    let settled = host
+        .settle_session_unilaterally(&session_id)
+        .expect("host must unilaterally recover 50% payment after buyer ghosts");
+    assert_eq!(settled.rail, BASE_SEPOLIA_RAIL);
+    assert_eq!(settled.amount, 16 * RATE_PER_SLICE);
+    assert_eq!(settled.reference, ghost_tx_hash.to_vec());
+    assert_eq!(host.verifier_settlement_tx_count(), 1);
+    assert_eq!(fac_state.verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fac_state.settle_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fac_state.last_settled_amount.load(Ordering::SeqCst),
+        (16 * RATE_PER_SLICE) as u64
+    );
+
+    // Second unilateral settle call is idempotent and does not submit a duplicate /settle tx.
+    let settled_again = host
+        .settle_session_unilaterally(&session_id)
+        .expect("idempotent cached settlement");
+    assert_eq!(settled_again, settled);
+    assert_eq!(fac_state.settle_calls.load(Ordering::SeqCst), 1);
+
+    host.shutdown().await;
+    fac_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
 }

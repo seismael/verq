@@ -1,5 +1,13 @@
-//! Sequential batched Host & Buyer sessions backed by native 16 KiB BLAKE3 `bao-tree` proofs
-//! (`iroh_blobs::Hash`) and `verq_core::accounting` (v0.1 per-slice & v0.2 scaled pricing).
+//! Security-hardened Host & Buyer transfer sessions backed by native 16 KiB BLAKE3 `bao-tree`
+//! proofs (`iroh_blobs::Hash`) and `verq_core::accounting`.
+//!
+//! Security invariants enforced:
+//! 1. `QuoteBody.total_bytes` is signed and matched against `BaoContent::total_bytes()`.
+//! 2. `RangeRequest` binds `session_id`, `buyer_nonce`, and TLS-authenticated `buyer_key_id`.
+//! 3. `SliceAck` MAC covers `buyer_nonce` + all cumulative counters; host credit is released
+//!    **only** after `HostVoucherVerifier::verify_voucher` succeeds (atomic rollback on failure).
+//! 4. `HostSession::validate_and_countersign_receipt` verifies every `ReceiptBody` field,
+//!    host-settled `SettlementRef`, and strict `buyer_ack_sig` before countersigning `host_sig`.
 
 use verq_core::accounting::{AimdCreditWindow, SessionAccounting, VerifiedAckDelta};
 use verq_core::{
@@ -9,9 +17,12 @@ use verq_core::{
 
 use crate::MarketError;
 use crate::bao::{BaoContent, root_bytes_from_content_id, verify_and_decode_slice_range};
-use crate::crypto::{Ed25519Identity, compute_slice_ack_mac};
-use crate::settlement::SettlementAdapter;
-use crate::types::{ByteRange, Quote, RangeRequest, Receipt, ReceiptBody, SliceAck};
+use crate::crypto::{
+    ED25519_ALG_ID, Ed25519Identity, ExpectedSessionReceipt, compute_slice_ack_mac, derive_key_id,
+    validate_receipt_against_session,
+};
+use crate::settlement::{HostVoucherVerifier, SettlementAdapter};
+use crate::types::{ByteRange, Quote, RangeRequest, Receipt, ReceiptBody, SettlementRef, SliceAck};
 
 /// Validated `bao-tree` encoded slice range delivered in response to a `RangeRequest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,19 +32,33 @@ pub struct BaoRangeBatch {
     pub encoded_bao: Vec<u8>,
 }
 
-/// Host-side transfer session enforcing persistent credit bounds and monotonic `SliceAck` accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundSessionPeer {
+    session_id: SessionId,
+    buyer_nonce: Nonce16,
+    buyer_key_id: KeyId,
+    buyer_pubkey: [u8; 32],
+    initial_start_byte: u64,
+}
+
+/// Host-side transfer session enforcing authenticated peer binding, payment-gated credit release,
+/// persistent reconnect debt, and strict receipt validation prior to countersigning.
 #[derive(Debug)]
 pub struct HostSession {
     quote: Quote,
     selected_rail: String,
+    pay_to: Vec<u8>,
     content: BaoContent,
     tls_exporter_secret: [u8; 32],
     credit_window: AimdCreditWindow,
     accounting: SessionAccounting,
+    bound_peer: Option<BoundSessionPeer>,
     highest_sent_slice: u64,
     unacked_retry_count: u32,
     total_bytes_sent: u64,
     last_ack_delta: Option<VerifiedAckDelta>,
+    last_ack_mac: Option<Digest32>,
+    settled_ref: Option<SettlementRef>,
 }
 
 impl HostSession {
@@ -50,11 +75,17 @@ impl HostSession {
                 "BaoContent ContentId does not match Quote",
             ));
         }
+        if content.total_bytes() != quote.body.total_bytes {
+            return Err(MarketError::InvalidField(
+                "BaoContent total_bytes does not match signed Quote.total_bytes",
+            ));
+        }
         let selected_rail = selected_rail.into();
         let offer = quote
             .body
             .find_offer(&selected_rail)
             .ok_or(MarketError::InvalidField("selected_rail not in Quote"))?;
+        let pay_to = offer.pay_to.clone();
 
         let credit_window = AimdCreditWindow::new(
             quote.body.credit_window.initial_bytes,
@@ -66,21 +97,25 @@ impl HostSession {
         Ok(Self {
             quote,
             selected_rail,
+            pay_to,
             content,
             tls_exporter_secret,
             credit_window,
             accounting,
+            bound_peer: None,
             highest_sent_slice: 0,
             unacked_retry_count: 0,
             total_bytes_sent: 0,
             last_ack_delta: None,
+            last_ack_mac: None,
+            settled_ref: None,
         })
     }
 
     /// Rebinds only `tls_exporter_secret` after a hard connection drop + reconnect.
     ///
-    /// Preserves `credit_window` (including `unpaid_bytes_in_flight`), `highest_sent_slice`,
-    /// `unacked_retry_count`, and `SessionAccounting` so reconnecting can never reset unpaid debt.
+    /// Preserves `credit_window` (including `unpaid_bytes_in_flight`), `bound_peer`,
+    /// `highest_sent_slice`, `unacked_retry_count`, and `SessionAccounting`.
     pub fn on_reconnect(&mut self, new_tls_exporter_secret: [u8; 32]) {
         self.tls_exporter_secret = new_tls_exporter_secret;
     }
@@ -115,11 +150,18 @@ impl HostSession {
         self.last_ack_delta
     }
 
-    /// Validates `RangeRequest`, charges only newly sent slices past `highest_sent_slice`,
-    /// caps unacked retransmissions, and actively refuses with `CreditLimitExceeded` when capped.
+    #[must_use]
+    pub fn settled_ref(&self) -> Option<&SettlementRef> {
+        self.settled_ref.as_ref()
+    }
+
+    /// Validates `RangeRequest` against the authenticated peer public key (`conn.remote_id()`),
+    /// locks `(session_id, buyer_nonce, buyer_key_id, buyer_pubkey)` on first request, and
+    /// enforces persistent credit bounds and bounded unacked retries.
     pub fn accept_range_request(
         &mut self,
         req: &RangeRequest,
+        authenticated_buyer_pubkey: &[u8; 32],
     ) -> Result<BaoRangeBatch, MarketError> {
         if req.quote_id != self.quote.body.quote_id
             || req.content_id != self.quote.body.content_id
@@ -127,6 +169,13 @@ impl HostSession {
         {
             return Err(MarketError::InvalidField(
                 "RangeRequest does not match active Quote/rail",
+            ));
+        }
+
+        let expected_buyer_key_id = derive_key_id(ED25519_ALG_ID, authenticated_buyer_pubkey);
+        if req.buyer_key_id != expected_buyer_key_id {
+            return Err(MarketError::CryptoFailed(
+                "RangeRequest.buyer_key_id does not match authenticated TLS peer identity",
             ));
         }
 
@@ -139,6 +188,40 @@ impl HostSession {
             return Err(MarketError::InvalidField(
                 "RangeRequest slice range out of bounds",
             ));
+        }
+
+        if let Some(bound) = self.bound_peer {
+            if req.session_id != bound.session_id {
+                return Err(MarketError::InvalidField(
+                    "RangeRequest session_id mismatch",
+                ));
+            }
+            if req.buyer_nonce != bound.buyer_nonce {
+                return Err(MarketError::InvalidField(
+                    "RangeRequest buyer_nonce changed mid-session",
+                ));
+            }
+            if req.buyer_key_id != bound.buyer_key_id
+                || authenticated_buyer_pubkey != &bound.buyer_pubkey
+            {
+                return Err(MarketError::CryptoFailed(
+                    "RangeRequest buyer identity changed mid-session",
+                ));
+            }
+        } else {
+            let initial_start_byte = req
+                .start_slice
+                .checked_mul(SLICE_QUANTUM_BYTES as u64)
+                .ok_or(MarketError::InvalidField(
+                    "start_slice byte offset overflow",
+                ))?;
+            self.bound_peer = Some(BoundSessionPeer {
+                session_id: req.session_id,
+                buyer_nonce: req.buyer_nonce,
+                buyer_key_id: req.buyer_key_id,
+                buyer_pubkey: *authenticated_buyer_pubkey,
+                initial_start_byte,
+            });
         }
 
         let acked_slice = self.accounting.cumulative_verified_slices();
@@ -190,17 +273,31 @@ impl HostSession {
         })
     }
 
-    /// Validates an incoming cumulative `SliceAck`, verifying the TLS-exporter MAC over all
-    /// cumulative counters, advancing monotonic accounting, and releasing exact verified bytes.
-    pub fn accept_slice_ack(&mut self, ack: &SliceAck) -> Result<VerifiedAckDelta, MarketError> {
-        if ack.content_id != self.quote.body.content_id {
-            return Err(MarketError::InvalidField("SliceAck ContentId mismatch"));
+    /// Validates an incoming cumulative `SliceAck`:
+    /// 1. Checks session binding & TLS-exporter MAC covering `buyer_nonce` + all cumulative counters.
+    /// 2. Stages the monotonic accounting delta without mutating state yet.
+    /// 3. Cryptographically verifies `ack.payment_voucher` via `verifier`.
+    /// 4. Only after voucher verification passes, commits accounting and releases credit.
+    pub fn accept_slice_ack(
+        &mut self,
+        ack: &SliceAck,
+        verifier: &mut dyn HostVoucherVerifier,
+    ) -> Result<VerifiedAckDelta, MarketError> {
+        ack.validate()?;
+        let bound = self.bound_peer.ok_or(MarketError::InvalidField(
+            "SliceAck received before any authenticated RangeRequest",
+        ))?;
+        if ack.session_id != bound.session_id || ack.content_id != self.quote.body.content_id {
+            return Err(MarketError::InvalidField(
+                "SliceAck session_id or ContentId mismatch",
+            ));
         }
 
         let expected_mac = compute_slice_ack_mac(
             &self.tls_exporter_secret,
             &ack.session_id,
             &ack.content_id,
+            &bound.buyer_nonce,
             ack.cumulative_verified_slices,
             ack.cumulative_verified_bytes,
             ack.cumulative_billable_units,
@@ -211,25 +308,116 @@ impl HostSession {
             ));
         }
 
-        let delta = self.accounting.apply_ack(
+        // Stage accounting update first so voucher rejection leaves host state untouched.
+        let mut staged_accounting = self.accounting.clone();
+        let delta = staged_accounting.apply_ack(
             ack.cumulative_verified_slices,
             ack.cumulative_verified_bytes,
             ack.cumulative_billable_units,
         )?;
+
+        verifier.verify_voucher(
+            ack.session_id,
+            &self.selected_rail,
+            &self.pay_to,
+            ack.cumulative_billable_units,
+            ack.payment_voucher.as_deref(),
+        )?;
+
+        self.accounting = staged_accounting;
         if delta.delta_slices > 0 {
             self.unacked_retry_count = 0;
         }
         self.credit_window.on_flow_ack(delta.credit_release_bytes);
         self.last_ack_delta = Some(delta);
+        self.last_ack_mac = Some(ack.session_binding_mac);
         Ok(delta)
+    }
+
+    /// Executes host-authoritative net settlement using the highest verified voucher stored in `verifier`.
+    ///
+    /// Callable both on clean transfer completion AND unilaterally if the buyer ghosts mid-transfer.
+    pub fn settle_session(
+        &mut self,
+        verifier: &mut dyn HostVoucherVerifier,
+    ) -> Result<SettlementRef, MarketError> {
+        let bound = self.bound_peer.ok_or(MarketError::SettlementFailed(
+            "cannot settle session with no bound peer".to_owned(),
+        ))?;
+        if self.accounting.cumulative_verified_slices() == 0 {
+            return Err(MarketError::SettlementFailed(
+                "cannot settle session with zero verified slices".to_owned(),
+            ));
+        }
+        if let Some(existing) = &self.settled_ref {
+            return Ok(existing.clone());
+        }
+        let settled =
+            verifier.settle_session(bound.session_id, &self.selected_rail, &self.pay_to)?;
+        if settled.rail != self.selected_rail
+            || settled.amount != self.accounting.cumulative_units()
+        {
+            return Err(MarketError::SettlementFailed(
+                "host verifier settled unexpected rail or amount".to_owned(),
+            ));
+        }
+        self.settled_ref = Some(settled.clone());
+        Ok(settled)
+    }
+
+    /// Strictly validates a buyer-signed `Receipt` against every host session invariant and
+    /// countersigns `host_sig` only if all checks pass.
+    pub fn validate_and_countersign_receipt(
+        &self,
+        host_id: &Ed25519Identity,
+        receipt: &mut Receipt,
+    ) -> Result<(), MarketError> {
+        let bound = self.bound_peer.ok_or(MarketError::ReceiptValidationFailed(
+            "unknown session: no authenticated RangeRequest recorded",
+        ))?;
+        let last_mac = self
+            .last_ack_mac
+            .as_ref()
+            .ok_or(MarketError::ReceiptValidationFailed(
+                "no verified SliceAck recorded for session",
+            ))?;
+        let settled = self
+            .settled_ref
+            .as_ref()
+            .ok_or(MarketError::ReceiptValidationFailed(
+                "session has not been settled by host yet",
+            ))?;
+
+        let verified_bytes = self.accounting.cumulative_verified_bytes();
+        let expected = ExpectedSessionReceipt {
+            session_id: &bound.session_id,
+            buyer_nonce: &bound.buyer_nonce,
+            buyer_pubkey: &bound.buyer_pubkey,
+            expected_verified_slices: self.accounting.cumulative_verified_slices(),
+            expected_verified_bytes: verified_bytes,
+            expected_verified_range: ByteRange {
+                start: bound.initial_start_byte,
+                end: bound.initial_start_byte.saturating_add(verified_bytes),
+            },
+            expected_session_binding_mac: last_mac,
+            expected_settlement_ref: settled,
+        };
+
+        validate_receipt_against_session(
+            &self.quote,
+            receipt,
+            &host_id.public_key_bytes(),
+            &expected,
+        )?;
+        host_id.countersign_receipt_as_host(receipt)
     }
 }
 
-/// Buyer-side transfer session enforcing verify-before-ack and exact slice-boundary resume.
+/// Buyer-side transfer session enforcing verify-before-ack, signed `Quote.total_bytes`,
+/// `buyer_nonce`-bound `SliceAck` MACs, and exact slice-boundary resume.
 #[derive(Debug)]
 pub struct BuyerSession {
     quote: Quote,
-    total_bytes: u64,
     initial_start_byte: u64,
     selected_rail: String,
     session_id: SessionId,
@@ -245,10 +433,9 @@ pub struct BuyerSession {
 }
 
 impl BuyerSession {
-    /// Initializes a buyer session from a verified `Quote` and known blob `total_bytes`.
+    /// Initializes a buyer session from a verified `Quote` (using signed `quote.body.total_bytes`).
     pub fn new(
         quote: Quote,
-        total_bytes: u64,
         selected_rail: impl Into<String>,
         session_id: SessionId,
         buyer_nonce: Nonce16,
@@ -276,7 +463,6 @@ impl BuyerSession {
 
         Ok(Self {
             quote,
-            total_bytes,
             initial_start_byte: 0,
             selected_rail,
             session_id,
@@ -290,6 +476,16 @@ impl BuyerSession {
             acks_sent: 0,
             last_session_mac: [0u8; 32],
         })
+    }
+
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.quote.body.total_bytes
+    }
+
+    #[must_use]
+    pub const fn total_slices(&self) -> u64 {
+        self.quote.body.total_slices()
     }
 
     #[must_use]
@@ -332,7 +528,8 @@ impl BuyerSession {
 
     /// Builds the next sequential `RangeRequest` sized to fit inside the buyer's active credit window.
     #[must_use]
-    pub fn next_range_request(&self, total_slices: u64) -> Option<RangeRequest> {
+    pub fn next_range_request(&self) -> Option<RangeRequest> {
+        let total_slices = self.total_slices();
         let start_slice = self.resume_start_slice();
         if start_slice >= total_slices {
             return None;
@@ -355,8 +552,8 @@ impl BuyerSession {
         })
     }
 
-    /// Verifies the full 16 KiB `bao-tree` batch against `Quote.content_id` **before** updating
-    /// accounting, authorizing a cumulative voucher, or emitting a `SliceAck`.
+    /// Verifies the full 16 KiB `bao-tree` batch against `Quote.content_id` & signed
+    /// `Quote.total_bytes` **before** authorizing a cumulative voucher or emitting `SliceAck`.
     pub fn ingest_batch(
         &mut self,
         batch: &BaoRangeBatch,
@@ -377,7 +574,7 @@ impl BuyerSession {
         let root = root_bytes_from_content_id(&self.quote.body.content_id);
         let verified_bytes = verify_and_decode_slice_range(
             &root,
-            self.total_bytes,
+            self.quote.body.total_bytes,
             batch.start_slice,
             batch.slice_count,
             &batch.encoded_bao,
@@ -394,7 +591,7 @@ impl BuyerSession {
             self.accounting.rate_unit_slices(),
         );
 
-        adapter.authorize_voucher(self.session_id, new_units)?;
+        let payment_voucher = adapter.authorize_voucher(self.session_id, new_units)?;
 
         let delta = self
             .accounting
@@ -406,6 +603,7 @@ impl BuyerSession {
             &self.tls_exporter_secret,
             &self.session_id,
             &self.quote.body.content_id,
+            &self.buyer_nonce,
             new_slices,
             new_bytes,
             new_units,
@@ -420,6 +618,7 @@ impl BuyerSession {
             cumulative_verified_bytes: new_bytes,
             cumulative_billable_units: new_units,
             session_binding_mac: mac,
+            payment_voucher,
         })
     }
 
@@ -446,14 +645,22 @@ impl BuyerSession {
         );
     }
 
-    /// Executes the single net settlement transaction and signs canonical CBOR of `ReceiptBody`.
-    pub fn finalize_receipt(
+    /// Signs a `Receipt` over an already-settled `SettlementRef` (returned by host-side settlement).
+    pub fn build_signed_receipt(
         &self,
         buyer_id: &Ed25519Identity,
-        adapter: &mut dyn SettlementAdapter,
+        settlement_ref: SettlementRef,
     ) -> Result<Receipt, MarketError> {
-        let settlement_ref =
-            adapter.settle_session(self.session_id, self.accounting.cumulative_units())?;
+        if settlement_ref.rail != self.selected_rail {
+            return Err(MarketError::InvalidField(
+                "SettlementRef rail does not match active BuyerSession rail",
+            ));
+        }
+        if settlement_ref.amount != self.accounting.cumulative_units() {
+            return Err(MarketError::InvalidField(
+                "SettlementRef amount does not match buyer SessionAccounting",
+            ));
+        }
         let verified_bytes = self.accounting.cumulative_verified_bytes();
         let body = ReceiptBody {
             session_id: self.session_id,
@@ -471,9 +678,20 @@ impl BuyerSession {
         };
         buyer_id.sign_receipt_as_buyer(body)
     }
+
+    /// Convenience buyer-settled finalizer for offline vector tests where the buyer invokes `adapter`.
+    pub fn finalize_receipt(
+        &self,
+        buyer_id: &Ed25519Identity,
+        adapter: &mut dyn SettlementAdapter,
+    ) -> Result<Receipt, MarketError> {
+        let settlement_ref =
+            adapter.settle_session(self.session_id, self.accounting.cumulative_units())?;
+        self.build_signed_receipt(buyer_id, settlement_ref)
+    }
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+fn ct_eq_32(a: &Digest32, b: &Digest32) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= a[i] ^ b[i];

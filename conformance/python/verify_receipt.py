@@ -4,12 +4,12 @@ Independent Python Gate 5 offline verifier for VERQ Market Vocabulary (v0.1 & v0
 
 Verifies:
 1. Byte-for-byte RFC 8949 canonical CBOR parity between Rust ciborium and Python cbor2.
-2. QuoteBody schema version (1 or 2), non-inverted validity bounds, and canonical RailOffer
-   key 4 (rate_unit_slices >= 2, v2-only, paid-only) rules.
+2. QuoteBody schema version (1 or 2), signed total_bytes (key 10 >= 1), non-inverted
+   validity bounds, and canonical RailOffer key 4 (rate_unit_slices >= 2, v2-only, paid-only) rules.
 3. Referenced Quote host_key_id and Ed25519 host_sig over canonical QuoteBody.
 4. Receipt-to-Quote linkage (quote_id, content_id, advertised rail, exact cumulative ceiling
    amount = ceil(verified_slices * ask_rate / rate_unit_slices)).
-5. Exact physical 16 KiB slice-to-byte bounds (including 1-byte trailing partial slices).
+5. Exact physical 16 KiB slice-to-byte bounds AND verified_range.end <= Quote.total_bytes.
 6. Mandatory buyer_ack_sig (and optional host_sig) over canonical CBOR of ReceiptBody.
 
 Dependencies: pip install cbor2 cryptography blake3
@@ -81,10 +81,20 @@ def verify_bundle_bytes(raw_bundle: bytes) -> str:
         reencoded_receipt_body == expected_receipt_body_cbor
     ), "ReceiptBody canonical CBOR mismatch between Rust ciborium and Python cbor2"
 
-    # 2. Validate QuoteBody version, validity bounds, and canonical v0.2 RailOffer rules.
+    # 2. Validate QuoteBody keys (1..=10 including signed total_bytes), version, validity, and offers.
+    assert set(quote_body.keys()) == set(range(1, 11)), (
+        f"QuoteBody must have keys 1..=10 (including key 10 total_bytes), got {set(quote_body.keys())}"
+    )
     quote_version: int = quote_body[1]
     assert quote_version in (1, 2), f"Unsupported QuoteBody version: {quote_version}"
     assert quote_body[4] == SLICE_QUANTUM_BYTES, "Quote.slice_size must be 16384"
+
+    quote_total_bytes: int = quote_body[10]
+    assert (
+        isinstance(quote_total_bytes, int)
+        and not isinstance(quote_total_bytes, bool)
+        and quote_total_bytes >= 1
+    ), f"QuoteBody.total_bytes must be >= 1, got {quote_total_bytes!r}"
 
     validity = quote_body[8]
     assert validity[2] >= validity[1], "Quote validity window is inverted"
@@ -138,9 +148,12 @@ def verify_bundle_bytes(raw_bundle: bytes) -> str:
         f"ceil({verified_slices} * {ask_rate} / {rate_unit_slices}) = {expected_amount}"
     )
 
-    # 5. Verify physical partial-slice byte bounds and range consistency.
+    # 5. Verify physical partial-slice bounds and signed Quote.total_bytes ceiling.
     assert range_end >= range_start and (range_end - range_start) == verified_bytes, (
         "verified_range length != verified_bytes"
+    )
+    assert range_end <= quote_total_bytes, (
+        f"verified_range.end ({range_end}) exceeds signed Quote.total_bytes ({quote_total_bytes})"
     )
     if verified_slices == 0:
         assert verified_bytes == 0, "zero slices with non-zero bytes"
@@ -160,10 +173,11 @@ def verify_bundle_bytes(raw_bundle: bytes) -> str:
 
     return (
         f"PASS [Python cbor2 offline verifier]: "
-        f"canonical CBOR byte-identical | quote_v={quote_version} | rail={rail} | "
-        f"rate={ask_rate}/{rate_unit_slices} slices | verified_bytes={verified_bytes} | "
-        f"verified_slices={verified_slices} | settled_amount={settled_amount} | "
-        f"buyer_ack_sig=OK | host_sig={'OK' if receipt_host_sig else 'OMITTED'}"
+        f"canonical CBOR byte-identical | quote_v={quote_version} | total_bytes={quote_total_bytes} | "
+        f"rail={rail} | rate={ask_rate}/{rate_unit_slices} slices | "
+        f"verified_bytes={verified_bytes} | verified_slices={verified_slices} | "
+        f"settled_amount={settled_amount} | buyer_ack_sig=OK | "
+        f"host_sig={'OK' if receipt_host_sig else 'OMITTED'}"
     )
 
 
@@ -177,3 +191,4 @@ if __name__ == "__main__":
         sys.stderr.write("Usage: python conformance/python/verify_receipt.py <bundle.cbor>\n")
         sys.exit(2)
     verify_bundle(Path(sys.argv[1]))
+
