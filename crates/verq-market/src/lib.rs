@@ -1,4 +1,4 @@
-//! VERQ Market Vocabulary (`verq-market/0.1`).
+//! VERQ Market Vocabulary (`verq-market/0.2`).
 //!
 //! Implements the 4 canonical wire messages (`Quote`, `RangeRequest`, `SliceAck`, `Receipt`)
 //! encoded in Deterministic CBOR (RFC 8949 §4.2.1), native 16 KiB BLAKE3 `bao-tree` verified

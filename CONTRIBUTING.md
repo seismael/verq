@@ -1,6 +1,6 @@
 # Contributing to VERQ
 
-Thank you for your interest in contributing to **VERQ** (*Verifiable Exchange & Retrieval Market Protocol*, `verq-market/0.2`).
+Thank you for your interest in contributing to **VERQ** (verify-before-pay bulk transfer protocol & CLI, `verq-market/0.2`).
 
 Please read [`AGENTS.md`](./AGENTS.md), [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), and [`docs/MARKET_SPEC.md`](./docs/MARKET_SPEC.md) before submitting code or specification proposals.
 
@@ -66,6 +66,6 @@ python conformance/python/verify_receipt.py vectors/gate5_x402_sepolia_bundle.cb
 
 1. **Real implementations only:** Zero mocks or stubbed handlers in production crates/CLI. Loopback servers belong strictly inside `tests/`.
 2. **Keep PRs focused & docs aligned:** One logical change per PR; update matching docs when behavior or architecture changes with approval.
-3. **Preserve all 8 protocol invariants** listed in `AGENTS.md §3` and `docs/MARKET_SPEC.md`.
+3. **Preserve all 10 protocol, billing & settlement invariants** listed in `AGENTS.md §4` and `docs/MARKET_SPEC.md`.
 4. **Commit messages:** Follow [Conventional Commits](https://www.conventionalcommits.org/).
 5. **Security issues:** Do **not** open public issues for security vulnerabilities. Follow [`SECURITY.md`](./SECURITY.md).

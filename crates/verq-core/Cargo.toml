@@ -1,6 +1,6 @@
 [package]
 name = "verq-core"
-description = "no_std domain primitives, normative constants, error codes, and deterministic AIMD credit/accounting state machine for VERQ (verq-market/0.1)."
+description = "no_std domain primitives, normative constants, error codes, and deterministic AIMD credit/accounting state machine for VERQ (verq-market/0.2)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

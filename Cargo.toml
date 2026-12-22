@@ -14,7 +14,7 @@ rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/seismael/verq"
 homepage = "https://verq.direct"
-keywords = ["quic", "merkle", "bao", "p2p", "verifiable"]
+keywords = ["iroh", "x402", "bao", "cbor", "verifiable"]
 categories = ["network-programming", "cryptography", "no-std"]
 
 [workspace.dependencies]

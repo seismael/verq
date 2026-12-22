@@ -5,4 +5,4 @@ contact_links:
     about: Please report security vulnerabilities privately via GitHub Security Advisories.
   - name: Canonical Protocol Specification
     url: https://github.com/seismael/verq/blob/main/docs/MARKET_SPEC.md
-    about: Read the normative verq-market/0.1 specification before filing an issue.
+    about: Read the normative verq-market/0.2 specification before filing an issue.

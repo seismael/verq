@@ -1,6 +1,6 @@
 # Security Policy
 
-**VERQ** (`verq-market/0.1`) is a security-critical verifiable data-exchange market protocol. We treat cryptographic, canonical-CBOR, accounting, credit-window, and reconnect-safety vulnerabilities with the highest priority.
+**VERQ** (`verq-market/0.2`) is a security-critical verifiable data-exchange market protocol. We treat cryptographic, canonical-CBOR, accounting, credit-window, and reconnect-safety vulnerabilities with the highest priority.
 
 ## Supported Versions
 

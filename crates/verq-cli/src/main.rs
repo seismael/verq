@@ -36,7 +36,7 @@ const SLICES_PER_GIB: u64 = 65_536;
 #[command(
     name = "verq",
     version,
-    about = "VERQ (verq-market/0.2) — Verifiable Exchange & Retrieval CLI over iroh QUIC"
+    about = "VERQ (verq-market/0.2) — Verify-before-pay bulk transfer CLI over iroh QUIC"
 )]
 struct Cli {
     #[command(subcommand)]

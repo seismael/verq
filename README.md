@@ -1,20 +1,18 @@
-# VERQ — Verifiable Exchange & Retrieval Market Protocol (`verq-market/0.2`)
+# VERQ
 
-**VERQ** defines a minimal, rail-agnostic, wire-level **market vocabulary** that sits between existing verified bulk-streaming transports (`iroh-blobs` over QUIC) and existing payment rails (`none/v1`, `x402`, `MPP`, enterprise invoices).
-
-> **One-sentence definition:** VERQ lets any independent host and any independent buyer—who have never met and share no proprietary SDK—transact multi-GB content-addressed bulk data for free (`ask = 0`) or paid (`ask > 0`, including exact `$0.01–$0.05/GiB` USDC rates) with 16 KiB verify-before-ack streaming, bounded host credit exposure, exact mid-file resume, and single net settlement backed by offline-verifiable cryptographic receipts.
+**Verify-before-pay bulk transfer protocol & CLI (`iroh` QUIC + `x402` / MPP / invoices).** Stream multi-GB AI weights, datasets, and snapshots with 16 KiB BLAKE3 `bao-tree` proofs, bounded host credit exposure, exact mid-file crash resume, and single net settlement backed by offline-verifiable canonical CBOR receipts (`verq-market/0.2`).
 
 ---
 
 ## Why VERQ Exists
 
-Existing infrastructure solves transport and payment independently, but leaves the **host-to-buyer commercial contract** unstandardized:
+Existing infrastructure solves verified streaming and programmatic payments independently, but leaves the **host-to-buyer commercial contract** unstandardized:
 
-* **Transport & verified streaming (`iroh` + `iroh-blobs`):** Moves 16 KiB BLAKE3 `bao-tree` verified chunks over QUIC with NAT traversal, but has zero quoting, pricing, credit-risk control, or receipt semantics.
+* **Transport & verified streaming (`iroh` + `iroh-blobs`):** Moves 16 KiB BLAKE3 `bao-tree` verified chunks over QUIC with NAT traversal, but has zero quoting, pricing, credit-risk control, or delivery receipt semantics.
 * **Payment rails (`x402` v2, `MPP`, USDC, corporate invoices):** Settle real money at machine speed, but assume a trusted HTTP server and provide no per-16 KiB verified-delivery guarantees against untrusted multi-peer hosts.
 * **Siloed paid-CDN prototypes:** Couple pricing, receipts, and transport to a single blockchain, utility token, or proprietary SDK.
 
-**VERQ does not rebuild QUIC, hashing, or payment rails.** It standardizes the **4-message canonical CBOR market layer** (`verq-market/0.2`, backwards-compatible with `v0.1`) connecting them so independent implementations (Rust, Python, Go, TypeScript) interoperate byte-for-byte.
+**VERQ does not rebuild QUIC, hashing, or payment rails.** It specifies a minimal, rail-agnostic **4-message canonical CBOR market vocabulary** connecting them so any independent host and any independent buyer—who have never met and share no proprietary SDK—can transact for free (`ask = 0`) or paid (`ask > 0`, including exact `$0.01–$0.05/GiB` USDC rates) with byte-identical cross-language interoperability.
 
 ---
 
@@ -36,9 +34,22 @@ Existing infrastructure solves transport and payment independently, but leaves t
 |   Transport: iroh 1.7 QUIC (single-connection ALPN "verq-market/0")     |
 |   Integrity: iroh-blobs 0.105 (16 KiB BLAKE3 bao-tree, disk-streamed)   |
 |   Settlement: none/v1 | x402 v2 EIP-3009 facilitator | MPP | invoice:*  |
-|   v2+ Reserved Seam: Raw quinn + rustls (aws-lc-rs FIPS/CNSA) + SHA-2/3 |
+|   Reserved Seam: Raw quinn + rustls (aws-lc-rs FIPS/CNSA) + SHA-2/3     |
 +-------------------------------------------------------------------------+
 ```
+
+---
+
+## Version Taxonomy
+
+VERQ keeps four distinct version identifiers intentionally decoupled so protocol upgrades never break existing signatures or vectors:
+
+| Identifier | Value | Role |
+| :--- | :--- | :--- |
+| **Specification** | `verq-market/0.2` | Current Market Vocabulary spec (fully backwards-compatible with `0.1`). |
+| **Quote Schema** | `QuoteBody.version = 1 \| 2` | `1` = per-slice pricing only (`v0.1`); `2` = permits optional `RailOffer` key `4: rate_unit_slices >= 2` (`v0.2`). |
+| **QUIC ALPN** | `verq-market/0` | Single-connection `iroh` QUIC binding shared across `0.1` and `0.2`. |
+| **Crypto DSTs** | `verq-market-v1-*` | Frozen Domain Separation Tag family (`key-id`, `quote-sig`, `receipt-sig`, `slice-ack-mac`) kept at `v1` for signature compatibility. |
 
 ---
 
